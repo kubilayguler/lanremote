@@ -1,0 +1,52 @@
+name: Release
+
+# Every push to main refreshes the rolling "latest" release.
+# Pushing a tag like v0.2.0 creates a separate versioned release.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # .cargo/config.toml holds local GNU-toolchain paths (see setup.ps1); CI uses MSVC.
+      - name: Drop local cargo config
+        shell: bash
+        run: rm -f .cargo/config.toml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/lanremote.exe lanremote.exe
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            gh release delete "$TAG" --yes 2>/dev/null || true
+            gh release create "$TAG" lanremote.exe --title "$TAG" --generate-notes
+          else
+            gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+            gh release create latest lanremote.exe \
+              --target "$GITHUB_SHA" \
+              --title "Latest build" \
+              --notes "Automatic build of ${GITHUB_SHA::7} from main."
+          fi
