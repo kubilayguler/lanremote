@@ -1,0 +1,39 @@
+[package]
+name = "lanremote"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+bincode = "1"
+bzip2 = "0.6.1"
+clap = { version = "4.6.10", features = ["derive"] }
+crossbeam-channel = "0.5.17"
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts"] }
+openh264 = { version = "0.9.10", default-features = false, features = ["libloading"] }
+openh264-sys2 = { version = "0.9.10", default-features = false, features = ["libloading"] }
+rayon = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+socket2 = "0.6.7"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_QoS",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinSock",
+    "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

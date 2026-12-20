@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111318">
+<title>LAN Pano</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --fg:#14161a; --mut:#6b7280; --line:#e3e5ea; --acc:#2563eb; --ok:#16a34a; --err:#dc2626; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111318; --card:#1b1e25; --fg:#e8eaee; --mut:#9aa1ad; --line:#2a2e37; --acc:#4f8bff; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:12px 16px 40px; }
+  header { display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--err); }
+  .dot.on { background:var(--ok); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-bottom:12px; }
+  textarea { width:100%; min-height:90px; resize:vertical; border:1px solid var(--line); border-radius:8px; padding:10px;
+             background:var(--bg); color:var(--fg); font:inherit; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  button, .btn { appearance:none; border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:8px;
+                 padding:9px 14px; font:inherit; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }
+  button.pri { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
+  button:active, .btn:active { transform:scale(.97); }
+  .grow { flex:1; }
+  #qr { display:none; gap:14px; align-items:center; }
+  #qr.show { display:flex; }
+  #qrbox { background:#fff; padding:8px; border-radius:8px; line-height:0; }
+  #qr small { color:var(--mut); word-break:break-all; }
+  #prog { height:4px; background:var(--acc); width:0; border-radius:2px; transition:width .1s; margin-top:8px; }
+  .item { display:flex; flex-direction:column; gap:6px; }
+  .meta { font-size:12px; color:var(--mut); display:flex; gap:8px; align-items:center; }
+  .meta .tag { background:var(--bg); border:1px solid var(--line); padding:0 6px; border-radius:6px; }
+  .txt { white-space:pre-wrap; word-break:break-word; margin:0; font:inherit; cursor:pointer; max-height:240px; overflow:auto; }
+  .item img { max-width:100%; max-height:320px; border-radius:8px; align-self:flex-start; background:var(--bg); }
+  .fname { word-break:break-all; font-weight:600; }
+  #drop { position:fixed; inset:0; background:rgba(37,99,235,.18); border:3px dashed var(--acc); display:none;
+          align-items:center; justify-content:center; font-size:22px; font-weight:700; z-index:9; }
+  #drop.show { display:flex; }
+  #toast { position:fixed; left:50%; bottom:20px; transform:translateX(-50%); background:var(--fg); color:var(--bg);
+           padding:9px 16px; border-radius:20px; opacity:0; transition:opacity .2s; pointer-events:none; z-index:10; }
+  #toast.show { opacity:1; }
+  .hint { color:var(--mut); font-size:13px; margin:6px 0 0; }
+  @media (max-width:520px) { #qr.show { flex-direction:column; align-items:flex-start; } }
+</style>
+</head>
+<body>
+<main>
+  <header><span class="dot" id="dot"></span><h1>LAN Pano <span id="where" style="font-weight:400;color:var(--mut)"></span></h1><button id="clear" title="Listeyi temizle">Temizle</button></header>
+
+  <div class="card" id="qr">
+    <div id="qrbox"></div>
+    <div><b>Telefonla da bağlanabilirsin</b><br><small id="qrurl"></small>
+      <p class="hint">Ctrl+V ile resim/dosya yapıştır, sürükle-bırak yap veya metin yaz → anında diğer cihazda.</p></div>
+  </div>
+
+  <div class="card">
+    <textarea id="t" placeholder="Metni yaz / yapıştır…  (Ctrl+Enter = gönder)"></textarea>
+    <div class="row">
+      <button class="pri grow" id="send">Gönder</button>
+      <button id="pick">📎 Dosya / Resim</button>
+      <button id="pcclip" hidden>💻 PC panosunu al</button>
+    </div>
+    <input type="file" id="file" multiple hidden>
+    <div id="prog"></div>
+  </div>
+
+  <div id="feed"></div>
+</main>
+<div id="drop">Bırak → gönder</div>
+<div id="toast"></div>
+
+<script>
+const CFG = /*CFG*/null || { k: new URLSearchParams(location.search).get('k') || '', local: false };
+const $ = id => document.getElementById(id);
+const api = p => p + (p.includes('?') ? '&' : '?') + 'k=' + encodeURIComponent(CFG.k) + (CFG.n ? '&n=' + encodeURIComponent(CFG.n) : '');
+if (CFG.name) $('where').textContent = '· ' + CFG.name;
+let items = [];
+
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), 1600); }
+const fmtSize = b => b < 1024 ? b + ' B' : b < 1048576 ? (b/1024).toFixed(0) + ' KB' : (b/1048576).toFixed(1) + ' MB';
+const fmtTime = ts => new Date(ts).toLocaleTimeString('tr-TR', { hour:'2-digit', minute:'2-digit' });
+
+// HTTP üzerinde navigator.clipboard yok -> execCommand yedeği (kullanıcı tıklaması içinde senkron çalışır)
+function copyText(t) {
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(t).then(() => toast('Kopyalandı ✓'), () => toast('Kopyalanamadı')); return; }
+  const ta = document.createElement('textarea'); ta.value = t; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;top:0;opacity:0';
+  document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, t.length);
+  let ok = false; try { ok = document.execCommand('copy'); } catch (e) {}
+  ta.remove(); toast(ok ? 'Kopyalandı ✓' : 'Kopyalanamadı — uzun basıp kopyala');
+}
+
+function el(tag, props = {}, ...kids) { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; }
+
+function renderItem(it) {
+  const src = { pc:'PC', tel:'Telefon', 'pc-pano':(CFG.name || 'PC') + ' panosu', eski:'Önceki' }[it.src] || it.src;
+  const meta = el('div', { className:'meta' }, el('span', { className:'tag', textContent:src }), fmtTime(it.ts));
+  const card = el('div', { className:'card item' }, meta);
+  if (it.kind === 'text') {
+    const pre = el('pre', { className:'txt', textContent:it.text, title:'Dokun = kopyala' });
+    pre.onclick = () => copyText(it.text);
+    const b = el('button', { className:'pri', textContent:'Kopyala' }); b.onclick = () => copyText(it.text);
+    card.append(pre, el('div', { className:'row' }, b));
+  } else {
+    const url = api('/f/' + encodeURIComponent(it.name));
+    if ((it.mime || '').startsWith('image/')) {
+      const a = el('a', { href:url, target:'_blank' }, el('img', { src:url, loading:'lazy', alt:it.name }));
+      card.append(a);
+    }
+    card.append(el('div', { className:'fname', textContent:it.name }),
+      el('div', { className:'row' },
+        el('a', { className:'btn', href:api('/f/' + encodeURIComponent(it.name) + '?dl=1'), textContent:'⬇ İndir (' + fmtSize(it.size) + ')' }),
+        el('a', { className:'btn', href:url, target:'_blank', textContent:'Aç' })));
+  }
+  return card;
+}
+
+function render() { $('feed').replaceChildren(...items.slice().reverse().map(renderItem)); }
+
+// --- canlı akış (SSE)
+function connect() {
+  const es = new EventSource(api('/events'));
+  es.onopen = () => $('dot').classList.add('on');
+  es.onerror = () => $('dot').classList.remove('on');
+  es.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === 'init') { items = m.items; render(); }
+    else if (m.t === 'add') { items.push(m.item); $('feed').prepend(renderItem(m.item)); }
+    else if (m.t === 'clear') { items = []; render(); }
+  };
+}
+connect();
+
+// --- gönderme
+async function sendText() {
+  const text = $('t').value; if (!text.trim()) return;
+  const r = await fetch(api('/text'), { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ text }) });
+  const j = await r.json().catch(() => ({}));
+  if (r.ok) { $('t').value = ''; toast(j.pcCopied ? 'Gönderildi · ' + (CFG.name || 'PC') + ' panosuna kopyalandı ✓' : 'Gönderildi ✓'); }
+  else toast('Hata: ' + (j.err || r.status));
+}
+
+function uploadOne(file, name, done, total) {
+  return new Promise((res, rej) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', api('/upload?name=' + encodeURIComponent(name)));
+    x.upload.onprogress = e => { if (e.lengthComputable) $('prog').style.width = ((done + e.loaded) / total * 100) + '%'; };
+    x.onload = () => x.status === 200 ? res() : rej(new Error(x.status));
+    x.onerror = () => rej(new Error('ağ'));
+    x.send(file);
+  });
+}
+
+async function uploadFiles(files) {
+  files = [...files]; if (!files.length) return;
+  const total = files.reduce((s, f) => s + f.size, 0) || 1; let done = 0;
+  const t0 = performance.now();
+  try {
+    for (const f of files) {
+      let name = f.name;
+      if (!name || /^image\.(png|jpe?g|gif|webp)$/i.test(name)) {   // panodan yapıştırılan resim
+        const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+        name = 'pano-' + new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + '.' + ext;
+      }
+      await uploadOne(f, name, done, total); done += f.size;
+    }
+    const s = (performance.now() - t0) / 1000;
+    toast(`${files.length} dosya gönderildi ✓ (${fmtSize(total)}, ${(total/1048576/Math.max(s,.001)).toFixed(1)} MB/s)`);
+  } catch (e) { toast('Yükleme hatası: ' + e.message); }
+  setTimeout(() => $('prog').style.width = 0, 400);
+}
+
+$('send').onclick = sendText;
+$('t').onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendText(); } };
+$('pick').onclick = () => $('file').click();
+$('file').onchange = e => { uploadFiles(e.target.files); e.target.value = ''; };
+$('clear').onclick = () => { if (confirm('Liste temizlensin mi? (Dosyalar diskte kalır)')) fetch(api('/clear'), { method:'POST' }); };
+
+// Ctrl+V ile resim/dosya yapıştırma
+document.addEventListener('paste', e => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) { e.preventDefault(); uploadFiles(files); }
+});
+
+// Sürükle-bırak
+let dragN = 0;
+addEventListener('dragenter', e => { if (e.dataTransfer?.types.includes('Files')) { dragN++; $('drop').classList.add('show'); } });
+addEventListener('dragleave', () => { if (--dragN <= 0) { dragN = 0; $('drop').classList.remove('show'); } });
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); dragN = 0; $('drop').classList.remove('show'); uploadFiles(e.dataTransfer.files); });
+
+// Sunucu PC'de: QR göster.  Diğer PC / telefonda: "<ad> panosunu al" butonu
+if (CFG.local) {
+  $('qr').classList.add('show'); $('qrurl').textContent = CFG.url;
+  const s = document.createElement('script');
+  s.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js';
+  s.onload = () => new QRCode($('qrbox'), { text:CFG.url, width:150, height:150, correctLevel:QRCode.CorrectLevel.M });
+  s.onerror = () => $('qrbox').replaceChildren('QR yüklenemedi (internet yok) — adresi elle gir');
+  document.head.appendChild(s);
+} else {
+  $('pcclip').hidden = false;
+  $('pcclip').textContent = '💻 ' + (CFG.name || 'PC') + ' panosunu al';
+  $('pcclip').onclick = async () => {
+    const j = await (await fetch(api('/pcclip'))).json();
+    if (!j.ok) toast(j.err || 'Alınamadı');
+  };
+}
+</script>
+</body>
+</html>

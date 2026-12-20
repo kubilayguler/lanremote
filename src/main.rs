@@ -1,0 +1,68 @@
+// GUI app: no console window.
+#![windows_subsystem = "windows"]
+
+mod client;
+mod config;
+mod discovery;
+mod h264;
+mod host;
+mod launcher;
+mod net;
+mod netopt;
+mod pano;
+mod proto;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "lanremote", about = "LAN remote control: mouse/keyboard + optional screen mirroring")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Remote view window (started by the main menu).
+    Client {
+        host: String,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT)]
+        port: u16,
+        #[arg(long, default_value = "")]
+        host_name: String,
+        #[arg(long)]
+        device_id: u64,
+        #[arg(long)]
+        device_name: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, value_enum, default_value_t = proto::Mode::Video)]
+        mode: proto::Mode,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+    },
+    /// Keyboard hook helper of a viewer window (started by the viewer).
+    #[command(hide = true)]
+    Keyhook { viewer_pid: u32 },
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        None => launcher::run(),
+        Some(Cmd::Keyhook { viewer_pid }) => client::hook::run_helper(viewer_pid),
+        Some(Cmd::Client { host, port, host_name, device_id, device_name, token, mode, fps }) => {
+            let host_name = if host_name.is_empty() { host.clone() } else { host_name };
+            client::run(client::Config {
+                host,
+                port,
+                host_name,
+                device_id,
+                device_name,
+                token,
+                mode,
+                fps,
+            })
+        }
+    }
+}
