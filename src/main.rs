@@ -11,6 +11,7 @@ mod net;
 mod netopt;
 mod pano;
 mod proto;
+mod updater;
 
 use clap::{Parser, Subcommand};
 
@@ -49,7 +50,10 @@ enum Cmd {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        None => launcher::run(),
+        None => {
+            updater::run_if_needed();
+            launcher::run()
+        }
         Some(Cmd::Keyhook { viewer_pid }) => client::hook::run_helper(viewer_pid),
         Some(Cmd::Client { host, port, host_name, device_id, device_name, token, mode, fps }) => {
             let host_name = if host_name.is_empty() { host.clone() } else { host_name };

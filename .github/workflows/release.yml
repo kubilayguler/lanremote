@@ -48,5 +48,7 @@ jobs:
             gh release create latest lanremote.exe \
               --target "$GITHUB_SHA" \
               --title "Latest build" \
-              --notes "Automatic build of ${GITHUB_SHA::7} from main."
+              --notes "Automatic build from main. The exe checks this marker to self-update.
+
+              commit: ${GITHUB_SHA}"
           fi

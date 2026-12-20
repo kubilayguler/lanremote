@@ -4,6 +4,11 @@ use std::path::PathBuf;
 const DLL: &str = "openh264-2.6.0-win64.dll";
 
 fn main() {
+    // CI sets GITHUB_SHA: the exe then knows which build it is (self-update compares it).
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    if let Ok(sha) = std::env::var("GITHUB_SHA") {
+        println!("cargo:rustc-env=LANREMOTE_COMMIT={sha}");
+    }
     println!("cargo:rerun-if-changed=vendor/{DLL}");
     let src = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
         .join("vendor")
