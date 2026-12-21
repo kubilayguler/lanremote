@@ -332,13 +332,19 @@ impl Launcher {
 
     fn settings_section(&mut self, ui: &mut egui::Ui) {
         let mut cfg = self.cfg.lock().unwrap();
-        let before = cfg.video;
+        let before = (cfg.video, cfg.fps, cfg.hw_encode);
         ui.horizontal(|ui| {
             ui.label("Mod:");
             ui.radio_value(&mut cfg.video, true, "Ekran + kontrol");
             ui.radio_value(&mut cfg.video, false, "Sadece fare/klavye");
         });
-        if before != cfg.video {
+        ui.horizontal(|ui| {
+            ui.label("FPS:");
+            ui.radio_value(&mut cfg.fps, 60, "60");
+            ui.radio_value(&mut cfg.fps, 120, "120");
+        });
+        ui.checkbox(&mut cfg.hw_encode, "GPU kodlama (deneysel, host)");
+        if before != (cfg.video, cfg.fps, cfg.hw_encode) {
             cfg.save();
         }
     }

@@ -93,9 +93,6 @@ pub struct NavResult {
     pub toggle_pin: bool,
     pub toggle_char: bool,
     pub set_bitrate: Option<u32>,
-    /// Movement of the navbar this frame (drag on its background).
-    pub drag_delta: egui::Vec2,
-    pub dragging: bool,
     /// Double click on the background: back to the default position.
     pub reset_pos: bool,
 }
@@ -175,7 +172,7 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
         .anchor(Align2::CENTER_TOP, vec2(0.0, 6.0) + offset)
         .order(Order::Foreground)
         .interactable(true)
-        .sense(Sense::click_and_drag())
+        .sense(Sense::click())
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(18, 18, 22, (215.0 * alpha) as u8))
@@ -309,8 +306,6 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
                 });
         });
     if interactive {
-        out.drag_delta = area.response.drag_delta();
-        out.dragging = area.response.dragged();
         out.reset_pos = area.response.double_clicked();
     }
     out.popup_open = egui::Popup::is_any_open(ctx);

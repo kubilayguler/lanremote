@@ -232,7 +232,8 @@ struct App {
     navbar_rect: Option<Rect>,
     /// User-chosen navbar position, relative to the default top-center spot.
     navbar_offset: Vec2,
-    navbar_dragging: bool,
+    /// Last pointer position of an active Shift+drag of the navbar.
+    nav_drag_from: Option<Pos2>,
     /// Last visible navbar rect; hover zone that reveals it again once hidden.
     navbar_last_rect: Option<Rect>,
     navbar_until: f64,
@@ -256,7 +257,7 @@ impl App {
             video_rect: Rect::NOTHING,
             navbar_rect: None,
             navbar_offset: Vec2::ZERO,
-            navbar_dragging: false,
+            nav_drag_from: None,
             navbar_last_rect: None,
             navbar_until: 4.0,
             pinned: false,
@@ -275,7 +276,14 @@ impl App {
     }
 
     fn over_navbar(&self, p: Pos2) -> bool {
-        !self.grabbed && (self.popup_open || self.navbar_dragging || self.navbar_rect.is_some_and(|r| r.expand(4.0).contains(p)))
+        !self.grabbed && (self.popup_open || self.nav_drag_from.is_some() || self.navbar_rect.is_some_and(|r| r.expand(4.0).contains(p)))
+    }
+
+    /// Moves the navbar by `d`, keeping it on screen (default spot is top-center, 6 px down).
+    fn move_navbar(&mut self, d: Vec2, screen: Rect) {
+        let half = (screen.width() / 2.0 - 40.0).max(0.0);
+        let o = self.navbar_offset + d;
+        self.navbar_offset = vec2(o.x.clamp(-half, half), o.y.clamp(0.0, (screen.height() - 40.0).max(0.0)));
     }
 
     fn release_all(&mut self) {
@@ -334,6 +342,15 @@ impl App {
                         }
                     }
                 }
+                egui::Event::PointerMoved(p) if self.nav_drag_from.is_some() => {
+                    let from = self.nav_drag_from.replace(p).unwrap();
+                    self.move_navbar(p - from, screen);
+                }
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }
+                    if self.nav_drag_from.is_some() =>
+                {
+                    self.nav_drag_from = None;
+                }
                 egui::Event::PointerMoved(p) if capture && self.mode == Mode::Video && !relative => {
                     if self.video_rect.contains(p) && !self.over_navbar(p) {
                         let r = self.video_rect;
@@ -351,13 +368,14 @@ impl App {
                             continue;
                         }
                         if self.over_navbar(pos) {
-                            // Plain drag moves the navbar itself; Shift+drag moves the window.
-                            if button == egui::PointerButton::Primary
-                                && !nav_over_button
-                                && !self.grabbed
-                                && ctx.input(|i| i.modifiers.shift)
-                            {
-                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            // Shift+drag moves the navbar; Alt+drag moves the window.
+                            if button == egui::PointerButton::Primary && !nav_over_button && !self.grabbed {
+                                let m = ctx.input(|i| i.modifiers);
+                                if m.shift {
+                                    self.nav_drag_from = Some(pos);
+                                } else if m.alt {
+                                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                                }
                             }
                             continue;
                         }
@@ -516,13 +534,7 @@ impl eframe::App for App {
         let nav = navbar::show(&ctx, &stats, alpha, !self.grabbed, self.navbar_offset);
         if nav.reset_pos {
             self.navbar_offset = Vec2::ZERO;
-        } else if nav.drag_delta != Vec2::ZERO {
-            // Keep the bar on screen (default position is top-center, 6 px down).
-            let half = (screen.width() / 2.0 - 40.0).max(0.0);
-            let o = self.navbar_offset + nav.drag_delta;
-            self.navbar_offset = vec2(o.x.clamp(-half, half), o.y.clamp(0.0, (screen.height() - 40.0).max(0.0)));
         }
-        self.navbar_dragging = nav.dragging;
         self.navbar_rect = nav.rect;
         if nav.rect.is_some() {
             self.navbar_last_rect = nav.rect;

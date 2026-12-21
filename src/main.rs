@@ -45,6 +45,8 @@ enum Cmd {
     /// Keyboard hook helper of a viewer window (started by the viewer).
     #[command(hide = true)]
     Keyhook { viewer_pid: u32 },
+    #[command(hide = true)]
+    BenchEnc { fps: u32, frames: u32, report: String },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,6 +56,7 @@ fn main() -> anyhow::Result<()> {
             updater::run_if_needed();
             launcher::run()
         }
+        Some(Cmd::BenchEnc { fps, frames, report }) => host::bench(fps, frames, &report),
         Some(Cmd::Keyhook { viewer_pid }) => client::hook::run_helper(viewer_pid),
         Some(Cmd::Client { host, port, host_name, device_id, device_name, token, mode, fps }) => {
             let host_name = if host_name.is_empty() { host.clone() } else { host_name };

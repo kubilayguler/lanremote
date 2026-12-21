@@ -1,6 +1,7 @@
 //! Host video pipeline: capture -> encode -> packetize -> paced UDP sender,
 //! with a retransmission cache (NACK) and loss-driven adaptive bitrate.
 use super::capture::Capturer;
+use super::hwenc::HwEncoder;
 use crate::h264::{H264Encoder, I420};
 use crate::net;
 use crate::netopt::{QosFlow, WifiLowLatency, precise_timers};
@@ -11,6 +12,9 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// GPU (Media Foundation) H.264 encoding, chosen in the launcher; OpenH264 on the CPU otherwise.
+pub static USE_HW: AtomicBool = AtomicBool::new(false);
 
 const CACHE_SLOTS: usize = 8192;
 const MIN_KBPS: u32 = 3_000;
@@ -163,8 +167,7 @@ fn encode_loop(ctl: &Arc<VideoCtl>, fps: u32, writer: &Mutex<TcpStream>) -> Resu
     let mut cap = Capturer::new()?;
     let mut yuv = I420::new(cap.width, cap.height);
     let mut applied_kbps = ctl.target_kbps.load(Ordering::Relaxed);
-    let mut enc = H264Encoder::new(MAX_KBPS / 1000, fps)?;
-    enc.set_bitrate(applied_kbps);
+    let mut enc = Enc::new(&cap, fps, applied_kbps)?;
 
     let (ptx, prx) = crossbeam_channel::bounded::<Vec<Vec<u8>>>(3);
     {
@@ -205,7 +208,7 @@ fn encode_loop(ctl: &Arc<VideoCtl>, fps: u32, writer: &Mutex<TcpStream>) -> Resu
             let capture_us = fresh_capture_us.take().unwrap_or_else(now_us) as u32;
 
             let t0 = Instant::now();
-            let (data, key) = enc.encode(&yuv)?;
+            let (data, key) = enc.encode(&cap, &yuv)?;
             enc_time += t0.elapsed();
             enc_n += 1;
             if key {
@@ -254,7 +257,8 @@ fn encode_loop(ctl: &Arc<VideoCtl>, fps: u32, writer: &Mutex<TcpStream>) -> Resu
 
         let wake = if fresh_capture_us.is_some() { slot.checked_sub(early).unwrap_or(slot) } else { slot };
         let wait_ms = wake.saturating_duration_since(now).as_millis() as u32;
-        match cap.capture(wait_ms, &mut yuv) {
+        let got = if enc.is_hw() { cap.capture_gpu(wait_ms) } else { cap.capture(wait_ms, &mut yuv) };
+        match got {
             Ok(true) => {
                 have_image = true;
                 fresh_capture_us = Some(now_us());
@@ -269,10 +273,136 @@ fn encode_loop(ctl: &Arc<VideoCtl>, fps: u32, writer: &Mutex<TcpStream>) -> Resu
                         have_image = false;
                     }
                     cap = c;
+                    match Enc::new(&cap, fps, applied_kbps) {
+                        Ok(e) => enc = e,
+                        Err(e) => eprintln!("encoder reinit: {e:#}"),
+                    }
                     enc.force_keyframe();
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// Hardware (GPU) encoder when available, OpenH264 on the CPU otherwise.
+enum Enc {
+    Hw(HwEncoder),
+    Sw(H264Encoder),
+}
+
+impl Enc {
+    fn new(cap: &Capturer, fps: u32, kbps: u32) -> Result<Self> {
+        if USE_HW.load(Ordering::Relaxed) || std::env::var_os("LANREMOTE_HW").is_some() {
+            match HwEncoder::new(&cap.device, cap.width as u32, cap.height as u32, fps, kbps) {
+                Ok(e) => {
+                    eprintln!("encoder: hardware ({}x{} @{fps})", cap.width, cap.height);
+                    return Ok(Self::Hw(e));
+                }
+                Err(e) => eprintln!("hardware encoder unavailable: {e:#}; using software"),
+            }
+        }
+        let mut e = H264Encoder::new(MAX_KBPS / 1000, fps)?;
+        e.set_bitrate(kbps);
+        Ok(Self::Sw(e))
+    }
+
+    fn is_hw(&self) -> bool {
+        matches!(self, Self::Hw(_))
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        match self {
+            Self::Hw(e) => e.set_bitrate(kbps),
+            Self::Sw(e) => e.set_bitrate(kbps),
+        }
+    }
+
+    fn force_keyframe(&mut self) {
+        match self {
+            Self::Hw(e) => e.force_keyframe(),
+            Self::Sw(e) => e.force_keyframe(),
+        }
+    }
+
+    fn encode(&mut self, cap: &Capturer, yuv: &I420) -> Result<(&[u8], bool)> {
+        match self {
+            Self::Hw(e) => e.encode(cap.frame()),
+            Self::Sw(e) => e.encode(yuv),
+        }
+    }
+}
+
+/// Encoder benchmark (hidden `bench-enc` command): encodes `frames` frames as fast as
+/// possible, writes a report to `report` and the raw stream to `report`.h264.
+pub fn bench(fps: u32, frames: u32, report: &str) -> Result<()> {
+    use std::io::Write;
+    precise_timers();
+    let mut out = String::new();
+    let mut cap = Capturer::new()?;
+    let mut yuv = I420::new(cap.width, cap.height);
+    let mut enc = Enc::new(&cap, fps, 40_000)?;
+    out += &format!("hw={} {}x{}\n", enc.is_hw(), cap.width, cap.height);
+    let mut dec = crate::h264::H264Decoder::new()?;
+    let mut decoded = 0u32;
+    let mut raw = std::fs::File::create(format!("{report}.h264"))?;
+    let _ = if enc.is_hw() { cap.capture_gpu(200) } else { cap.capture(200, &mut yuv) };
+    let (mut total, mut worst, mut bytes, mut keys) = (Duration::ZERO, Duration::ZERO, 0usize, 0u32);
+    let start = Instant::now();
+    for i in 0..frames {
+        let due = start + Duration::from_secs_f64(i as f64 / fps as f64);
+        while Instant::now() < due {
+            std::thread::yield_now();
+        }
+        let mut conv = Duration::ZERO;
+        if std::env::var_os("BENCH_ANIM").is_some() {
+            let buf = cap.fill_test(i);
+            if !enc.is_hw() {
+                let c0 = Instant::now();
+                yuv.fill_from_bgra(&buf, cap.width * 4);
+                conv = c0.elapsed();
+            }
+        } else {
+            let _ = if enc.is_hw() { cap.capture_gpu(0) } else { cap.capture(0, &mut yuv) };
+        }
+        let t0 = Instant::now();
+        let (data, key) = enc.encode(&cap, &yuv)?;
+        let dt = t0.elapsed() + conv;
+        total += dt;
+        worst = worst.max(dt);
+        bytes += data.len();
+        keys += key as u32;
+        if i < 3 {
+            out += &format!("frame {i}: {} bytes key={key} {:?} head={:02x?}\n", data.len(), dt, &data[..data.len().min(8)]);
+        }
+        match if std::env::var_os("NODEC").is_some() { Ok((true, None)) } else { dec.decode(data, false) } {
+            Ok((true, _)) => decoded += 1,
+            Ok(_) => {
+                if i < 12 {
+                    out += &format!("frame {i}: no picture\n");
+                }
+            }
+            Err(e) => {
+                if i < 12 {
+                    out += &format!("frame {i}: decode error {e}\n");
+                }
+            }
+        }
+        raw.write_all(data)?;
+        if i % 100 == 99 {
+            out += &format!("up to {i}: avg {:?}\n", total / (i + 1));
+            if let Enc::Hw(h) = &enc {
+                out += &format!("  blt {:?} needinput {:?} wait-output {:?}\n", h.t[0] / (i + 1), h.t[1] / (i + 1), h.t[2] / (i + 1));
+            }
+        }
+    }
+    let el = start.elapsed();
+    out += &format!(
+        "{frames} frames in {el:?} = {:.1} fps; avg encode {:?}, worst {worst:?}, {:.1} Mbit/s, keyframes {keys}, decoded {decoded}\n",
+        frames as f64 / el.as_secs_f64(),
+        total / frames,
+        bytes as f64 * 8.0 / el.as_secs_f64() / 1e6
+    );
+    std::fs::write(report, out)?;
     Ok(())
 }

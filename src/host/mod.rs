@@ -1,8 +1,10 @@
 //! Host service: runs inside the launcher, accepts one controller at a time,
 //! asks the local user to approve unknown devices, injects input and streams the screen.
 mod capture;
+mod hwenc;
 mod inject;
 mod stream;
+pub use stream::bench;
 
 use crate::config::{AppConfig, id_key, random_token};
 use crate::net;
@@ -176,6 +178,7 @@ fn run_session(
     fps: u32,
 ) -> Result<()> {
     let video = if mode == Mode::Video {
+        stream::USE_HW.store(state.config.lock().unwrap().hw_encode, std::sync::atomic::Ordering::Relaxed);
         let ctl = stream::VideoCtl::new(udp.try_clone()?, SocketAddr::new(peer.ip(), udp_port));
         let handle = stream::start(ctl.clone(), fps.clamp(1, 240), writer.clone());
         Some((ctl, handle))

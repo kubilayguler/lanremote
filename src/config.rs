@@ -14,6 +14,8 @@ pub struct AppConfig {
     pub known_hosts: BTreeMap<String, String>,
     pub video: bool,
     pub fps: u32,
+    /// Experimental GPU (Media Foundation) H.264 encoding on the host.
+    pub hw_encode: bool,
     /// Access key of this PC's LAN Pano (shared board).
     pub pano_token: String,
 }
@@ -26,6 +28,7 @@ impl Default for AppConfig {
             known_hosts: BTreeMap::new(),
             video: true,
             fps: 60,
+            hw_encode: false,
             pano_token: String::new(),
         }
     }
