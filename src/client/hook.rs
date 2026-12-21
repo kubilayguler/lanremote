@@ -38,6 +38,10 @@ pub static CAPTURE: AtomicBool = AtomicBool::new(false);
 pub static CONNECTED: AtomicBool = AtomicBool::new(false);
 /// Typed characters are sent as Unicode instead of scancodes (layout independent). Per session.
 pub static CHAR_MODE: AtomicBool = AtomicBool::new(true);
+/// Shift / Alt physically held. While capturing, the hook swallows these keys, so egui never
+/// sees them; the helper still reports them.
+pub static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+pub static ALT_DOWN: AtomicBool = AtomicBool::new(false);
 static HELPER_IN: Mutex<Option<ChildStdin>> = Mutex::new(None);
 
 pub fn set_capture(on: bool) {
@@ -88,6 +92,11 @@ pub fn install(tx: Sender<C2H>, ctx: egui::Context) -> anyhow::Result<()> {
             match f.as_slice() {
                 ["K", scan, vk, ext, down] => {
                     let (Ok(scan), Ok(vk)) = (scan.parse(), vk.parse()) else { continue };
+                    match vk {
+                        0x10 | 0xA0 | 0xA1 => SHIFT_DOWN.store(*down == "1", Ordering::Relaxed),
+                        0x12 | 0xA4 | 0xA5 => ALT_DOWN.store(*down == "1", Ordering::Relaxed),
+                        _ => {}
+                    }
                     let _ = tx.send(C2H::Input(InputEvent::Key { scan, vk, extended: *ext == "1", down: *down == "1" }));
                 }
                 ["C", code, down] => {
@@ -99,6 +108,8 @@ pub fn install(tx: Sender<C2H>, ctx: egui::Context) -> anyhow::Result<()> {
                     ctx.request_repaint();
                 }
                 ["T", on] => {
+                    SHIFT_DOWN.store(false, Ordering::Relaxed);
+                    ALT_DOWN.store(false, Ordering::Relaxed);
                     CAPTURE.store(*on == "1", Ordering::Relaxed);
                     let _ = tx.send(C2H::Input(InputEvent::ReleaseAll));
                     ctx.request_repaint();

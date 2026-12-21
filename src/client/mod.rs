@@ -371,9 +371,9 @@ impl App {
                             // Shift+drag moves the navbar; Alt+drag moves the window.
                             if button == egui::PointerButton::Primary && !nav_over_button && !self.grabbed {
                                 let m = ctx.input(|i| i.modifiers);
-                                if m.shift {
+                                if m.shift || hook::SHIFT_DOWN.load(Ordering::Relaxed) {
                                     self.nav_drag_from = Some(pos);
-                                } else if m.alt {
+                                } else if m.alt || hook::ALT_DOWN.load(Ordering::Relaxed) {
                                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                                 }
                             }
