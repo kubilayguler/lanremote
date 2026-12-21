@@ -480,7 +480,7 @@ impl eframe::App for App {
             self.navbar_until = time + 1.5;
         }
         let visible = self.mode == Mode::Input || self.pinned || time < self.navbar_until;
-        let alpha = ctx.animate_bool_with_time(egui::Id::unique("navbar_fade"), visible, 0.2);
+        let alpha = ctx.animate_bool_with_time(egui::Id::new("navbar_fade"), visible, 0.2);
         let st = &self.shared.stats;
         let video = self.mode == Mode::Video;
         let stats = navbar::Stats {

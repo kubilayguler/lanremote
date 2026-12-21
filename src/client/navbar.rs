@@ -166,7 +166,7 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool) -
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
 
-    let area = egui::Area::new(Id::unique("navbar"))
+    let area = egui::Area::new(Id::new("navbar"))
         .anchor(Align2::CENTER_TOP, vec2(0.0, 6.0))
         .order(Order::Foreground)
         .interactable(true)
