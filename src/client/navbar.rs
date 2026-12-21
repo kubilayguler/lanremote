@@ -148,8 +148,13 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, alpha: f32) -> egui
     resp
 }
 
-fn stat(ui: &mut egui::Ui, text: String, color: Color32, alpha: f32) {
-    ui.label(egui::RichText::new(text).monospace().size(12.0).color(color.gamma_multiply(alpha)));
+/// Fixed-width stat cell: width comes from `template` (the widest expected text), so the
+/// navbar never changes size when the numbers change. Text is right-aligned in the cell.
+fn stat(ui: &mut egui::Ui, text: String, color: Color32, alpha: f32, template: &str) {
+    let font = egui::FontId::monospace(12.0);
+    let width = ui.painter().layout_no_wrap(template.to_string(), font.clone(), Color32::WHITE).size().x;
+    let (rect, _) = ui.allocate_exact_size(vec2(width.ceil(), 16.0), Sense::hover());
+    ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, text, font, color.gamma_multiply(alpha));
 }
 
 /// Draws the navbar. `alpha` 0..1 fades it; `interactive` false disables buttons (while input is grabbed).
@@ -194,23 +199,28 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool) -
                         ui.painter().circle_filled(dot.center(), 4.0, worst.color().gamma_multiply(alpha));
 
                         if !stats.connected {
-                            stat(ui, "disconnected".into(), RED, alpha);
+                            stat(ui, "disconnected".into(), RED, alpha, "disconnected");
                         } else {
                             let group = ui.scope(|ui| {
                             match stats.fps {
-                                Some(f) => stat(ui, format!("{f:>3.0} fps"), fps_level(f).color(), alpha),
-                                None => stat(ui, "input".into(), GRAY, alpha),
+                                Some(f) => stat(ui, format!("{f:.0} fps"), fps_level(f).color(), alpha, "000 fps"),
+                                None => stat(ui, "input".into(), GRAY, alpha, "input"),
                             }
                             match (stats.latency_ms, stats.rtt_ms) {
-                                (Some(l), _) => stat(ui, format!("{l:.0} ms"), latency_level(l).color(), alpha),
-                                (None, Some(r)) => stat(ui, format!("{r:.1} ms"), rtt_level(r).color(), alpha),
-                                _ => stat(ui, "-- ms".into(), GRAY, alpha),
+                                (Some(l), _) => stat(ui, format!("{l:.0} ms"), latency_level(l).color(), alpha, "000.0 ms"),
+                                (None, Some(r)) => stat(ui, format!("{r:.1} ms"), rtt_level(r).color(), alpha, "000.0 ms"),
+                                _ => stat(ui, "-- ms".into(), GRAY, alpha, "000.0 ms"),
                             }
-                            if let Some(l) = stats.loss_pct {
-                                stat(ui, format!("{l:.1}% loss"), loss_level(l).color(), alpha);
-                            }
-                            if let Some([w, h]) = stats.resolution {
-                                stat(ui, format!("{w}x{h}"), GRAY, alpha);
+                            // Video-mode slots stay reserved (placeholder) until their value arrives.
+                            if stats.fps.is_some() {
+                                match stats.loss_pct {
+                                    Some(l) => stat(ui, format!("{l:.1}% loss"), loss_level(l).color(), alpha, "00.0% loss"),
+                                    None => stat(ui, "--% loss".into(), GRAY, alpha, "00.0% loss"),
+                                }
+                                match stats.resolution {
+                                    Some([w, h]) => stat(ui, format!("{w}x{h}"), GRAY, alpha, "0000x0000"),
+                                    None => stat(ui, "--".into(), GRAY, alpha, "0000x0000"),
+                                }
                             }
                             });
                             if !stats.details.is_empty() {
@@ -220,15 +230,19 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool) -
                                     }
                                 });
                             }
-                            if let Some(b) = stats.bitrate_mbps {
+                            if stats.show_bitrate {
                                 let a = if stats.bitrate_sel == 0 { "A " } else { "" };
-                                stat(ui, format!("{a}{b:.0} Mb"), GRAY, alpha);
+                                match stats.bitrate_mbps {
+                                    Some(b) => stat(ui, format!("{a}{b:.0} Mb"), GRAY, alpha, "A 000 Mb"),
+                                    None => stat(ui, "-- Mb".into(), GRAY, alpha, "A 000 Mb"),
+                                }
                             }
                             stat(
                                 ui,
                                 if stats.capture { "● ctrl" } else { "○ local" }.into(),
                                 if stats.capture { GREEN } else { GRAY },
                                 alpha,
+                                "○ local",
                             );
                         }
 
