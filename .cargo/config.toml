@@ -1,9 +1,0 @@
-# GNU toolchain without Visual Studio / MinGW (see setup.ps1, which writes this file):
-# - dlltool: LLVM dlltool (renamed copy of rustup's llvm-ar, llvm-tools component) builds the
-#   raw-dylib import libraries; rustup's GNU dlltool needs an assembler that is not shipped.
-# - ld.exe in the -B dir is a copy of rust-lld: GNU ld mis-links LLVM short import libraries.
-[build]
-rustflags = [
-    "-C", "dlltool=C:/Users/oyunc/.cargo/llvm-dlltool/llvm-dlltool.exe",
-    "-C", "link-arg=-BC:/Users/oyunc/.cargo/lld-ld",
-]

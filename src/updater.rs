@@ -24,8 +24,8 @@ struct Release {
     size: u64,
 }
 
-/// The repo is private: a read-only GitHub token (fine-grained, Contents: read) is read from
-/// `%LOCALAPPDATA%\\LanRemote\\update_token.txt` or `LANREMOTE_UPDATE_TOKEN`. Never baked into the exe.
+/// Optional GitHub token (`LANREMOTE_UPDATE_TOKEN` or `%LOCALAPPDATA%\\LanRemote\\update_token.txt`),
+/// only needed if the repo is private. Never baked into the exe.
 fn token() -> Option<String> {
     let t = std::env::var("LANREMOTE_UPDATE_TOKEN").ok().or_else(|| {
         let dir = std::env::var_os("LOCALAPPDATA")?;
@@ -35,9 +35,11 @@ fn token() -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-fn curl_auth(token: &str) -> Command {
+fn curl_auth(token: Option<&str>) -> Command {
     let mut c = curl();
-    c.args(["-H", &format!("Authorization: Bearer {token}")]);
+    if let Some(t) = token {
+        c.args(["-H", &format!("Authorization: Bearer {t}")]);
+    }
     c
 }
 
@@ -48,7 +50,7 @@ fn curl() -> Command {
 }
 
 /// Asks GitHub for the `latest` release; `Some` when it is a different build than this one.
-fn check(current: &str, token: &str) -> Result<Option<Release>> {
+fn check(current: &str, token: Option<&str>) -> Result<Option<Release>> {
     let out = curl_auth(token)
         .args(["-sSL", "--fail", "--connect-timeout", "3", "--max-time", "8"])
         .args(["-H", "User-Agent: lanremote", "-H", "Accept: application/vnd.github+json"])
@@ -87,7 +89,7 @@ fn exe_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
 
 /// Downloads the release exe next to the running one, then swaps it in.
 /// A running exe cannot be overwritten on Windows, but it can be renamed.
-fn install(rel: &Release, token: &str, progress: &AtomicU64) -> Result<()> {
+fn install(rel: &Release, token: Option<&str>, progress: &AtomicU64) -> Result<()> {
     let (new, old, exe) = exe_paths()?;
     let _ = std::fs::remove_file(&new);
     let mut child = curl_auth(token)
@@ -170,8 +172,8 @@ pub fn run_if_needed() {
     if std::env::var_os(SKIP_ENV).is_some() {
         return;
     }
-    let Some(token) = token() else { return };
-    let Ok(Some(rel)) = check(current, &token) else { return };
+    let token = token();
+    let Ok(Some(rel)) = check(current, token.as_deref()) else { return };
 
     let progress = Arc::new(AtomicU64::new(0));
     let error = Arc::new(Mutex::new(None));
@@ -180,7 +182,7 @@ pub fn run_if_needed() {
     {
         let (progress, error, finished) = (progress.clone(), error.clone(), finished.clone());
         std::thread::spawn(move || {
-            match install(&rel, &token, &progress) {
+            match install(&rel, token.as_deref(), &progress) {
                 Ok(()) => progress.store(total, Ordering::Relaxed),
                 Err(e) => {
                     *error.lock().unwrap() = Some(format!("{e:#}"));

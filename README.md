@@ -40,12 +40,10 @@ Uzak pencerede:
 
 ## Otomatik güncelleme
 
-Repo özel olduğu için güncelleme kontrolü bir GitHub token'ı ister (exe'ye gömülü değildir):
-GitHub > Settings > Developer settings > Fine-grained tokens; yalnızca bu repo,
-**Contents: Read-only**. Token'ı her PC'de `%LOCALAPPDATA%\LanRemote\update_token.txt`
-dosyasına yaz (ya da `LANREMOTE_UPDATE_TOKEN` ortam değişkeni). Açılışta `latest` release'teki
-commit farklıysa progress bar ile indirir, exe'yi değiştirir ve yeniden başlar.
-Token yoksa kontrol sessizce atlanır. Yerel `cargo build` exe'leri güncellenmez.
+Açılışta `latest` release'teki commit bu exe'ninkinden farklıysa yeni exe progress bar ile
+indirilir, yerine konur ve uygulama yeniden başlar. Yerel `cargo build` exe'leri güncellenmez.
+Repo özel yapılırsa `%LOCALAPPDATA%\LanRemote\update_token.txt` dosyasına (ya da
+`LANREMOTE_UPDATE_TOKEN` değişkenine) Contents: Read-only yetkili bir GitHub token'ı yazılır.
 
 ## Derleme (Visual Studio gerekmez)
 
