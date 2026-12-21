@@ -24,6 +24,23 @@ struct Release {
     size: u64,
 }
 
+/// The repo is private: a read-only GitHub token (fine-grained, Contents: read) is read from
+/// `%LOCALAPPDATA%\\LanRemote\\update_token.txt` or `LANREMOTE_UPDATE_TOKEN`. Never baked into the exe.
+fn token() -> Option<String> {
+    let t = std::env::var("LANREMOTE_UPDATE_TOKEN").ok().or_else(|| {
+        let dir = std::env::var_os("LOCALAPPDATA")?;
+        std::fs::read_to_string(PathBuf::from(dir).join("LanRemote").join("update_token.txt")).ok()
+    })?;
+    let t = t.trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+fn curl_auth(token: &str) -> Command {
+    let mut c = curl();
+    c.args(["-H", &format!("Authorization: Bearer {token}")]);
+    c
+}
+
 fn curl() -> Command {
     let mut c = Command::new("curl.exe");
     c.creation_flags(CREATE_NO_WINDOW);
@@ -31,8 +48,8 @@ fn curl() -> Command {
 }
 
 /// Asks GitHub for the `latest` release; `Some` when it is a different build than this one.
-fn check(current: &str) -> Result<Option<Release>> {
-    let out = curl()
+fn check(current: &str, token: &str) -> Result<Option<Release>> {
+    let out = curl_auth(token)
         .args(["-sSL", "--fail", "--connect-timeout", "3", "--max-time", "8"])
         .args(["-H", "User-Agent: lanremote", "-H", "Accept: application/vnd.github+json"])
         .arg(format!("https://api.github.com/repos/{REPO}/releases/tags/latest"))
@@ -57,7 +74,7 @@ fn check(current: &str) -> Result<Option<Release>> {
         .and_then(|a| a.iter().find(|a| a["name"] == ASSET))
         .context("release has no exe")?;
     Ok(Some(Release {
-        url: asset["browser_download_url"].as_str().context("asset url")?.to_string(),
+        url: asset["url"].as_str().context("asset url")?.to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
     }))
 }
@@ -70,11 +87,11 @@ fn exe_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
 
 /// Downloads the release exe next to the running one, then swaps it in.
 /// A running exe cannot be overwritten on Windows, but it can be renamed.
-fn install(rel: &Release, progress: &AtomicU64) -> Result<()> {
+fn install(rel: &Release, token: &str, progress: &AtomicU64) -> Result<()> {
     let (new, old, exe) = exe_paths()?;
     let _ = std::fs::remove_file(&new);
-    let mut child = curl()
-        .args(["-sSL", "--fail", "--connect-timeout", "5", "-o"])
+    let mut child = curl_auth(token)
+        .args(["-sSL", "--fail", "--connect-timeout", "5", "-H", "Accept: application/octet-stream", "-o"])
         .arg(&new)
         .arg(&rel.url)
         .spawn()
@@ -153,7 +170,8 @@ pub fn run_if_needed() {
     if std::env::var_os(SKIP_ENV).is_some() {
         return;
     }
-    let Ok(Some(rel)) = check(current) else { return };
+    let Some(token) = token() else { return };
+    let Ok(Some(rel)) = check(current, &token) else { return };
 
     let progress = Arc::new(AtomicU64::new(0));
     let error = Arc::new(Mutex::new(None));
@@ -162,7 +180,7 @@ pub fn run_if_needed() {
     {
         let (progress, error, finished) = (progress.clone(), error.clone(), finished.clone());
         std::thread::spawn(move || {
-            match install(&rel, &progress) {
+            match install(&rel, &token, &progress) {
                 Ok(()) => progress.store(total, Ordering::Relaxed),
                 Err(e) => {
                     *error.lock().unwrap() = Some(format!("{e:#}"));

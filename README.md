@@ -38,6 +38,15 @@ Uzak pencerede:
 - Win tuşu ve Alt+Tab da host'a gider. Ctrl+Alt+Del gönderilemez (Windows güvenlik tuşu).
 - Kenarlardan sürükleyerek pencere boyutlanır, navbar'dan sürükleyerek taşınır.
 
+## Otomatik güncelleme
+
+Repo özel olduğu için güncelleme kontrolü bir GitHub token'ı ister (exe'ye gömülü değildir):
+GitHub > Settings > Developer settings > Fine-grained tokens; yalnızca bu repo,
+**Contents: Read-only**. Token'ı her PC'de `%LOCALAPPDATA%\LanRemote\update_token.txt`
+dosyasına yaz (ya da `LANREMOTE_UPDATE_TOKEN` ortam değişkeni). Açılışta `latest` release'teki
+commit farklıysa progress bar ile indirir, exe'yi değiştirir ve yeniden başlar.
+Token yoksa kontrol sessizce atlanır. Yerel `cargo build` exe'leri güncellenmez.
+
 ## Derleme (Visual Studio gerekmez)
 
 ```powershell
