@@ -230,6 +230,11 @@ struct App {
     texture: Option<egui::TextureHandle>,
     video_rect: Rect,
     navbar_rect: Option<Rect>,
+    /// User-chosen navbar position, relative to the default top-center spot.
+    navbar_offset: Vec2,
+    navbar_dragging: bool,
+    /// Last visible navbar rect; hover zone that reveals it again once hidden.
+    navbar_last_rect: Option<Rect>,
     navbar_until: f64,
     pinned: bool,
     bitrate_sel: u32,
@@ -250,6 +255,9 @@ impl App {
             texture: None,
             video_rect: Rect::NOTHING,
             navbar_rect: None,
+            navbar_offset: Vec2::ZERO,
+            navbar_dragging: false,
+            navbar_last_rect: None,
             navbar_until: 4.0,
             pinned: false,
             bitrate_sel: 0,
@@ -267,7 +275,7 @@ impl App {
     }
 
     fn over_navbar(&self, p: Pos2) -> bool {
-        !self.grabbed && (self.popup_open || self.navbar_rect.is_some_and(|r| r.expand(4.0).contains(p)))
+        !self.grabbed && (self.popup_open || self.navbar_dragging || self.navbar_rect.is_some_and(|r| r.expand(4.0).contains(p)))
     }
 
     fn release_all(&mut self) {
@@ -343,7 +351,12 @@ impl App {
                             continue;
                         }
                         if self.over_navbar(pos) {
-                            if button == egui::PointerButton::Primary && !nav_over_button && !self.grabbed {
+                            // Plain drag moves the navbar itself; Shift+drag moves the window.
+                            if button == egui::PointerButton::Primary
+                                && !nav_over_button
+                                && !self.grabbed
+                                && ctx.input(|i| i.modifiers.shift)
+                            {
                                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                             }
                             continue;
@@ -476,7 +489,9 @@ impl eframe::App for App {
 
         // Navbar: always visible in input mode; in video mode revealed near the top edge.
         let pointer = ctx.input(|i| i.pointer.latest_pos());
-        if pointer.is_some_and(|p| p.y - screen.top() < 48.0 || self.over_navbar(p)) || !connected || self.popup_open {
+        if pointer.is_some_and(|p| {
+            p.y - screen.top() < 48.0 || self.over_navbar(p) || self.navbar_last_rect.is_some_and(|r| r.expand(12.0).contains(p))
+        }) || !connected || self.popup_open {
             self.navbar_until = time + 1.5;
         }
         let visible = self.mode == Mode::Input || self.pinned || time < self.navbar_until;
@@ -498,8 +513,20 @@ impl eframe::App for App {
             pinned: self.pinned,
             char_mode: hook::CHAR_MODE.load(Ordering::Relaxed),
         };
-        let nav = navbar::show(&ctx, &stats, alpha, !self.grabbed);
+        let nav = navbar::show(&ctx, &stats, alpha, !self.grabbed, self.navbar_offset);
+        if nav.reset_pos {
+            self.navbar_offset = Vec2::ZERO;
+        } else if nav.drag_delta != Vec2::ZERO {
+            // Keep the bar on screen (default position is top-center, 6 px down).
+            let half = (screen.width() / 2.0 - 40.0).max(0.0);
+            let o = self.navbar_offset + nav.drag_delta;
+            self.navbar_offset = vec2(o.x.clamp(-half, half), o.y.clamp(0.0, (screen.height() - 40.0).max(0.0)));
+        }
+        self.navbar_dragging = nav.dragging;
         self.navbar_rect = nav.rect;
+        if nav.rect.is_some() {
+            self.navbar_last_rect = nav.rect;
+        }
         self.popup_open = nav.popup_open;
         if nav.toggle_pin {
             self.pinned = !self.pinned;

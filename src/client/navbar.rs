@@ -93,6 +93,11 @@ pub struct NavResult {
     pub toggle_pin: bool,
     pub toggle_char: bool,
     pub set_bitrate: Option<u32>,
+    /// Movement of the navbar this frame (drag on its background).
+    pub drag_delta: egui::Vec2,
+    pub dragging: bool,
+    /// Double click on the background: back to the default position.
+    pub reset_pos: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -158,7 +163,7 @@ fn stat(ui: &mut egui::Ui, text: String, color: Color32, alpha: f32, template: &
 }
 
 /// Draws the navbar. `alpha` 0..1 fades it; `interactive` false disables buttons (while input is grabbed).
-pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool) -> NavResult {
+pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, offset: egui::Vec2) -> NavResult {
     let mut out = NavResult::default();
     if alpha <= 0.01 {
         return out;
@@ -167,9 +172,10 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool) -
     let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
 
     let area = egui::Area::new(Id::new("navbar"))
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 6.0))
+        .anchor(Align2::CENTER_TOP, vec2(0.0, 6.0) + offset)
         .order(Order::Foreground)
         .interactable(true)
+        .sense(Sense::click_and_drag())
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(18, 18, 22, (215.0 * alpha) as u8))
@@ -302,6 +308,11 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool) -
                     });
                 });
         });
+    if interactive {
+        out.drag_delta = area.response.drag_delta();
+        out.dragging = area.response.dragged();
+        out.reset_pos = area.response.double_clicked();
+    }
     out.popup_open = egui::Popup::is_any_open(ctx);
     out.rect = Some(area.response.rect);
     out
