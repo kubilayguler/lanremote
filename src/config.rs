@@ -16,6 +16,9 @@ pub struct AppConfig {
     pub fps: u32,
     /// Experimental GPU (Media Foundation) H.264 encoding on the host.
     pub hw_encode: bool,
+    /// Host: name fragment of the virtual cable the client microphone is played into
+    /// (empty = VB-Cable).
+    pub mic_device: String,
     /// Access key of this PC's LAN Pano (shared board).
     pub pano_token: String,
 }
@@ -29,6 +32,7 @@ impl Default for AppConfig {
             video: true,
             fps: 60,
             hw_encode: false,
+            mic_device: String::new(),
             pano_token: String::new(),
         }
     }

@@ -4,6 +4,7 @@ mod navbar;
 mod stats;
 mod video;
 
+use crate::audio;
 use crate::net;
 use crate::proto::{C2H, H2C, InputEvent, Mode, now_us};
 use anyhow::{Context, Result, bail};
@@ -40,11 +41,12 @@ pub struct Shared {
     pub stats: stats::Stats,
     /// Host app locked the cursor: forward relative mouse motion (set by `H2C::RelativeMouse`).
     pub relative: AtomicBool,
+    pub audio: Arc<audio::Ctl>,
 }
 
 pub fn run(cfg: Config) -> Result<()> {
     match connect(&cfg) {
-        Ok((stream, udp, addr)) => run_viewer(cfg, stream, udp, addr),
+        Ok((stream, udp, audio, addr)) => run_viewer(cfg, stream, udp, audio, addr),
         Err(e) => {
             report("ERROR", &format!("{e:#}"));
             std::process::exit(1);
@@ -53,7 +55,7 @@ pub fn run(cfg: Config) -> Result<()> {
 }
 
 /// TCP connect + Hello; waits while the host user approves an unknown device.
-fn connect(cfg: &Config) -> Result<(TcpStream, std::net::UdpSocket, SocketAddr)> {
+fn connect(cfg: &Config) -> Result<(TcpStream, std::net::UdpSocket, std::net::UdpSocket, SocketAddr)> {
     let addr: SocketAddr = (cfg.host.as_str(), cfg.port)
         .to_socket_addrs()?
         .next()
@@ -65,6 +67,8 @@ fn connect(cfg: &Config) -> Result<(TcpStream, std::net::UdpSocket, SocketAddr)>
 
     let udp = net::udp_socket(SocketAddr::from(([0, 0, 0, 0], 0)))?;
     let udp_port = udp.local_addr()?.port();
+    let audio = net::udp_socket(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+    let audio_port = if cfg.mode == Mode::Video { audio.local_addr()?.port() } else { 0 };
     net::send_msg(
         &mut stream,
         &C2H::Hello {
@@ -74,6 +78,7 @@ fn connect(cfg: &Config) -> Result<(TcpStream, std::net::UdpSocket, SocketAddr)>
             mode: cfg.mode,
             udp_port,
             fps: cfg.fps,
+            audio_port,
         },
     )?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -89,21 +94,32 @@ fn connect(cfg: &Config) -> Result<(TcpStream, std::net::UdpSocket, SocketAddr)>
                 break;
             }
             H2C::Reject(why) => bail!("{why}"),
-            H2C::Pong { .. } | H2C::Stats { .. } | H2C::Pano { .. } | H2C::RelativeMouse(_) => {}
+            H2C::Pong { .. } | H2C::Stats { .. } | H2C::Pano { .. } | H2C::RelativeMouse(_) | H2C::MicStatus { .. } | H2C::MicInfo(_) => {}
         }
     }
     stream.set_read_timeout(None)?;
-    Ok((stream, udp, addr))
+    Ok((stream, udp, audio, addr))
 }
 
-fn run_viewer(cfg: Config, stream: TcpStream, udp: std::net::UdpSocket, addr: SocketAddr) -> Result<()> {
+fn run_viewer(
+    cfg: Config,
+    stream: TcpStream,
+    udp: std::net::UdpSocket,
+    audio_sock: std::net::UdpSocket,
+    addr: SocketAddr,
+) -> Result<()> {
     let shared = Arc::new(Shared {
         alive: AtomicBool::new(true),
         frame: Mutex::new(None),
         status: Mutex::new(String::new()),
         stats: stats::Stats::default(),
         relative: AtomicBool::new(false),
+        audio: Arc::new(audio::Ctl::default()),
     });
+    if cfg.mode == Mode::Video {
+        let s = shared.clone();
+        audio::client_start(shared.audio.clone(), audio_sock, addr, Arc::new(move || s.alive.load(Ordering::Relaxed)));
+    }
     hook::set_connected(true);
     hook::set_capture(cfg.mode == Mode::Video);
 
@@ -187,6 +203,17 @@ fn run_viewer(cfg: Config, stream: TcpStream, udp: std::net::UdpSocket, addr: So
                                 );
                                 crate::pano::open_url(&url);
                                 report("STATUS", "Pano iki bilgisayarda açıldı");
+                            }
+                            H2C::MicStatus { ok, text } => {
+                                if !ok {
+                                    shared.audio.mic_on.store(false, Ordering::Relaxed);
+                                }
+                                *shared.audio.mic_msg.lock().unwrap() = if ok { String::new() } else { text };
+                                ctx.request_repaint();
+                            }
+                            H2C::MicInfo(text) => {
+                                *shared.audio.mic_msg.lock().unwrap() = text;
+                                ctx.request_repaint();
                             }
                             H2C::RelativeMouse(on) => {
                                 shared.relative.store(on, Ordering::Relaxed);
@@ -516,7 +543,14 @@ impl eframe::App for App {
         let alpha = ctx.animate_bool_with_time(egui::Id::new("navbar_fade"), visible, 0.2);
         let st = &self.shared.stats;
         let video = self.mode == Mode::Video;
+        let au = &self.shared.audio;
         let stats = navbar::Stats {
+            audio: video.then(|| navbar::AudioView {
+                volume: au.volume.load(Ordering::Relaxed),
+                muted: au.muted.load(Ordering::Relaxed),
+                mic_on: au.mic_on.load(Ordering::Relaxed),
+                mic_msg: au.mic_msg.lock().unwrap().clone(),
+            }),
             fps: video.then(|| st.fps.opt().unwrap_or(0.0)),
             rtt_ms: st.rtt_ms.opt(),
             latency_ms: if video { st.latency_ms.opt() } else { None },
@@ -542,6 +576,19 @@ impl eframe::App for App {
         self.popup_open = nav.popup_open;
         if nav.toggle_pin {
             self.pinned = !self.pinned;
+        }
+        if nav.toggle_mute {
+            au.muted.fetch_xor(true, Ordering::Relaxed);
+        }
+        if let Some(v) = nav.set_volume {
+            au.volume.store(v, Ordering::Relaxed);
+            au.muted.store(v == 0, Ordering::Relaxed);
+        }
+        if nav.toggle_mic {
+            let on = !au.mic_on.load(Ordering::Relaxed);
+            au.mic_on.store(on, Ordering::Relaxed);
+            au.mic_msg.lock().unwrap().clear();
+            let _ = self.tx.send(C2H::MicEnable(on));
         }
         if nav.toggle_char {
             hook::set_char_mode(!hook::CHAR_MODE.load(Ordering::Relaxed));

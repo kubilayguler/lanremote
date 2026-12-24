@@ -38,6 +38,8 @@ pub enum C2H {
         mode: Mode,
         udp_port: u16,
         fps: u32,
+        /// Client UDP port for host audio (0 = no audio).
+        audio_port: u16,
     },
     Input(InputEvent),
     /// Fixed video bitrate in Mbit/s; 0 = automatic.
@@ -51,6 +53,8 @@ pub enum C2H {
     Report { loss_pct: f32, packets: u32, dropped_frames: u32, queue_ms: f32 },
     /// "Panoyu aç" pressed on the controlling PC: open the shared board on both PCs.
     OpenPano,
+    /// Microphone on/off: the host opens or closes its virtual cable device.
+    MicEnable(bool),
 }
 
 /// Host to client.
@@ -69,6 +73,11 @@ pub enum H2C {
     /// The host app hides and locks the cursor (e.g. Unity `Cursor.lockState = Locked`):
     /// the client must send relative mouse motion instead of absolute positions.
     RelativeMouse(bool),
+    /// Answer to `MicEnable`: `text` is the device name, or the reason it failed.
+    MicStatus { ok: bool, text: String },
+    /// Progress text about the microphone path (e.g. waiting for the host user to approve the
+    /// virtual cable install); does not change the on/off state.
+    MicInfo(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]

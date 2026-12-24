@@ -48,6 +48,7 @@ struct Launcher {
     status: Arc<Mutex<Option<(String, Kind)>>>,
     manual_ip: String,
     attention_for_pending: bool,
+    attention_for_cable: bool,
     /// Menu window hidden while a viewer window is open (the host service keeps running).
     hide: Arc<AtomicBool>,
     is_hidden: bool,
@@ -101,6 +102,7 @@ pub fn run() -> Result<()> {
                 status: Arc::new(Mutex::new(None)),
                 manual_ip: String::new(),
                 attention_for_pending: false,
+                attention_for_cable: false,
                 hide: Arc::new(AtomicBool::new(false)),
                 is_hidden: false,
             }))
@@ -270,6 +272,48 @@ impl Launcher {
                 });
             }
             None => self.attention_for_pending = false,
+        }
+
+        enum CableUi {
+            Ask,
+            Busy,
+            None,
+        }
+        let cable = match &*self.host.cable.lock().unwrap() {
+            crate::host::Cable::Asking(_) => CableUi::Ask,
+            crate::host::Cable::Installing => CableUi::Busy,
+            crate::host::Cable::Idle => CableUi::None,
+        };
+        match cable {
+            CableUi::Ask => {
+                if !self.attention_for_cable {
+                    self.attention_for_cable = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Critical,
+                    ));
+                }
+                card(ui, YELLOW, |ui| {
+                    ui.label(RichText::new("Sanal mikrofon kurulsun mu?").strong());
+                    ui.label("Bağlı cihazın mikrofonu için VB-Cable (vb-audio.com) indirilip kurulacak. Windows yönetici izni isteyecek.");
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("İndir ve kur").color(GREEN)).clicked() {
+                            self.host.answer_cable(true);
+                        }
+                        if ui.button("Vazgeç").clicked() {
+                            self.host.answer_cable(false);
+                        }
+                    });
+                });
+            }
+            CableUi::Busy => {
+                self.attention_for_cable = false;
+                card(ui, YELLOW, |ui| {
+                    ui.label("Sanal mikrofon (VB-Cable) kuruluyor... Yönetici izni penceresini onaylayın.");
+                });
+            }
+            CableUi::None => self.attention_for_cable = false,
         }
 
         let active = self.host.active.lock().unwrap().as_ref().map(|a| (a.name.clone(), a.ip, a.mode));

@@ -6,6 +6,7 @@ A small Rust remote-control tool for two Windows PCs on the same LAN.
 - **Input mode:** mouse and keyboard only, no video.
 - Automatic peer discovery, one-click connect, first-time approval on the host.
 - Relative mouse mode for cursor-locked games (e.g. Unity play mode).
+- **Audio (video mode):** the host's sound plays on the viewer, even when the host is muted. Volume/mute and a microphone button are in the navbar. The microphone is played into a virtual cable on the host: if [VB-Cable](https://vb-audio.com/Cable/) is missing, the host app offers to download and install it (signature-checked, Windows asks for admin rights); apps then pick "CABLE Output" as their microphone. Set `mic_device` in `config.json` to use another device.
 - Shared clipboard board for text, images and files.
 - Self-updates from the latest GitHub release on startup.
 

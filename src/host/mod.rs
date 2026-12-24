@@ -40,7 +40,16 @@ pub struct ActiveSession {
     writer: Arc<Mutex<TcpStream>>,
 }
 
+/// Virtual cable (VB-Cable) install flow for the client microphone.
+pub enum Cable {
+    Idle,
+    /// Waiting for the host user to allow the download + install.
+    Asking(Sender<bool>),
+    Installing,
+}
+
 pub struct HostState {
+    pub cable: Mutex<Cable>,
     pub pending: Mutex<Option<Approval>>,
     pub active: Mutex<Option<ActiveSession>>,
     pub error: Mutex<Option<String>>,
@@ -49,6 +58,12 @@ pub struct HostState {
 }
 
 impl HostState {
+    pub fn answer_cable(&self, allow: bool) {
+        if let Cable::Asking(tx) = &*self.cable.lock().unwrap() {
+            let _ = tx.send(allow);
+        }
+    }
+
     pub fn answer(&self, allow: bool) {
         if let Some(p) = self.pending.lock().unwrap().take() {
             let _ = p.reply.send(allow);
@@ -75,6 +90,7 @@ impl HostState {
 
 pub fn start(port: u16, config: Arc<Mutex<AppConfig>>, ctx: egui::Context) -> Arc<HostState> {
     let state = Arc::new(HostState {
+        cable: Mutex::new(Cable::Idle),
         pending: Mutex::new(None),
         active: Mutex::new(None),
         error: Mutex::new(None),
@@ -107,13 +123,13 @@ fn listen(port: u16, state: &Arc<HostState>) -> Result<()> {
     Ok(())
 }
 
-fn session(mut stream: TcpStream, state: &HostState, udp: &UdpSocket) -> Result<()> {
+fn session(mut stream: TcpStream, state: &Arc<HostState>, udp: &UdpSocket) -> Result<()> {
     net::tune_tcp(&stream)?;
     let peer = stream.peer_addr()?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let hello: C2H = net::recv_msg(&mut stream)?;
     stream.set_read_timeout(None)?;
-    let C2H::Hello { device_id, name, token, mode, udp_port, fps } = hello else {
+    let C2H::Hello { device_id, name, token, mode, udp_port, fps, audio_port } = hello else {
         bail!("expected Hello");
     };
 
@@ -160,7 +176,7 @@ fn session(mut stream: TcpStream, state: &HostState, udp: &UdpSocket) -> Result<
     });
     state.ctx.request_repaint();
 
-    let result = run_session(state, stream, writer, peer, mode, udp, udp_port, fps);
+    let result = run_session(state, stream, writer, peer, mode, udp, udp_port, fps, audio_port);
     state.active.lock().unwrap().take();
     state.ctx.request_repaint();
     result
@@ -168,7 +184,7 @@ fn session(mut stream: TcpStream, state: &HostState, udp: &UdpSocket) -> Result<
 
 #[allow(clippy::too_many_arguments)]
 fn run_session(
-    state: &HostState,
+    state: &Arc<HostState>,
     mut stream: TcpStream,
     writer: Arc<Mutex<TcpStream>>,
     peer: SocketAddr,
@@ -176,6 +192,7 @@ fn run_session(
     udp: &UdpSocket,
     udp_port: u16,
     fps: u32,
+    audio_port: u16,
 ) -> Result<()> {
     let video = if mode == Mode::Video {
         stream::USE_HW.store(state.config.lock().unwrap().hw_encode, std::sync::atomic::Ordering::Relaxed);
@@ -192,6 +209,17 @@ fn run_session(
         let (writer, stop) = (writer.clone(), watch_stop.clone());
         std::thread::spawn(move || watch_cursor_lock(writer, stop));
     }
+
+    // Video mode: stream the host's output (even when its speakers are muted) and accept the
+    // client's microphone.
+    let audio_stop = Arc::new(AtomicBool::new(false));
+    let mic = if mode == Mode::Video && audio_port != 0 {
+        crate::audio::host_send(udp.try_clone()?, SocketAddr::new(peer.ip(), audio_port), audio_stop.clone());
+        let device = state.config.lock().unwrap().mic_device.clone();
+        Some(Arc::new(crate::audio::MicSink::start(udp.try_clone()?, peer.ip(), &device)))
+    } else {
+        None
+    };
 
     let mut injector = inject::Injector::default();
     while let Ok(msg) = net::recv_msg::<C2H, _>(&mut stream) {
@@ -233,10 +261,32 @@ fn run_session(
                 }
                 Err(e) => eprintln!("pano: {e:#}"),
             },
+            C2H::MicEnable(on) => {
+                let reply = match mic.as_ref().map(|m| m.enable(on)) {
+                    Some(Ok(text)) => H2C::MicStatus { ok: true, text },
+                    Some(Err(e)) if on && format!("{e:#}").contains(crate::audio::NO_CABLE) => {
+                        // Offer to install VB-Cable; the host user decides (only for the default device).
+                        let custom = !state.config.lock().unwrap().mic_device.trim().is_empty();
+                        if custom {
+                            H2C::MicStatus { ok: false, text: format!("{e:#}") }
+                        } else {
+                            let (state, mic, writer) = (state.clone(), mic.clone().unwrap(), writer.clone());
+                            std::thread::spawn(move || cable_flow(&state, &mic, &writer));
+                            H2C::MicInfo("Host'ta sanal kablo yok: host'taki PC'de kurulum onayı bekleniyor".into())
+                        }
+                    }
+                    Some(Err(e)) => H2C::MicStatus { ok: false, text: format!("{e:#}") },
+                    None => H2C::MicStatus { ok: false, text: "Ses bu oturumda kapalı".into() },
+                };
+                if net::send_msg(&mut *writer.lock().unwrap(), &reply).is_err() {
+                    break;
+                }
+            }
             C2H::Hello { .. } => {}
         }
     }
     watch_stop.store(true, Ordering::Relaxed);
+    audio_stop.store(true, Ordering::Relaxed);
     injector.apply(InputEvent::ReleaseAll);
     if let Some((ctl, handle)) = video {
         ctl.stop.store(true, Ordering::Relaxed);
@@ -277,4 +327,46 @@ fn watch_cursor_lock(writer: Arc<Mutex<TcpStream>>, stop: Arc<AtomicBool>) {
         }
         last = now;
     }
+}
+
+fn send_to_client(writer: &Mutex<TcpStream>, msg: &H2C) {
+    let _ = net::send_msg(&mut *writer.lock().unwrap(), msg);
+}
+
+/// Asks the host user, installs VB-Cable, then opens the microphone path and tells the client.
+fn cable_flow(state: &HostState, mic: &crate::audio::MicSink, writer: &Mutex<TcpStream>) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    {
+        let mut c = state.cable.lock().unwrap();
+        if !matches!(*c, Cable::Idle) {
+            return;
+        }
+        *c = Cable::Asking(tx);
+    }
+    state.ctx.request_repaint();
+    let allowed = rx.recv_timeout(APPROVAL_TIMEOUT).unwrap_or(false);
+    let fail = |text: String| {
+        *state.cable.lock().unwrap() = Cable::Idle;
+        state.ctx.request_repaint();
+        send_to_client(writer, &H2C::MicStatus { ok: false, text });
+    };
+    if !allowed {
+        return fail("Host sanal mikrofon kurulumunu onaylamadı".into());
+    }
+    *state.cable.lock().unwrap() = Cable::Installing;
+    state.ctx.request_repaint();
+    send_to_client(writer, &H2C::MicInfo("Host'ta sanal kablo kuruluyor...".into()));
+    if let Err(e) = crate::cable::install() {
+        return fail(format!("{e:#}"));
+    }
+    // The new device can take a few seconds to show up.
+    for _ in 0..20 {
+        if let Ok(name) = mic.enable(true) {
+            *state.cable.lock().unwrap() = Cable::Idle;
+            state.ctx.request_repaint();
+            return send_to_client(writer, &H2C::MicStatus { ok: true, text: name });
+        }
+        std::thread::sleep(Duration::from_millis(750));
+    }
+    fail("Kurulum bitti ama cihaz görünmedi (PC'yi yeniden başlatmak gerekebilir)".into());
 }

@@ -64,7 +64,16 @@ pub fn loss_level(pct: f32) -> Level {
     }
 }
 
+/// Audio controls shown in video mode.
+pub struct AudioView {
+    pub volume: u32,
+    pub muted: bool,
+    pub mic_on: bool,
+    pub mic_msg: String,
+}
+
 pub struct Stats {
+    pub audio: Option<AudioView>,
     pub fps: Option<f32>,
     pub rtt_ms: Option<f32>,
     pub latency_ms: Option<f32>,
@@ -92,6 +101,9 @@ pub struct NavResult {
     pub popup_open: bool,
     pub toggle_pin: bool,
     pub toggle_char: bool,
+    pub toggle_mute: bool,
+    pub toggle_mic: bool,
+    pub set_volume: Option<u32>,
     pub set_bitrate: Option<u32>,
     /// Double click on the background: back to the default position.
     pub reset_pos: bool,
@@ -104,6 +116,8 @@ enum Icon {
     Fullscreen { exit: bool },
     Close,
     Pin { on: bool },
+    Speaker { muted: bool },
+    Mic { on: bool },
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, alpha: f32) -> egui::Response {
@@ -141,6 +155,31 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, alpha: f32) -> egui
             let s = Stroke::new(1.3, col);
             p.circle(c + vec2(0.0, -2.5), 3.0, if on { col } else { Color32::TRANSPARENT }, s);
             p.line_segment([c + vec2(0.0, 0.5), c + vec2(0.0, 6.0)], s);
+        }
+        Icon::Speaker { muted } => {
+            let pts = vec![c + vec2(-6.0, -2.0), c + vec2(-3.0, -2.0), c + vec2(0.5, -5.0), c + vec2(0.5, 5.0), c + vec2(-3.0, 2.0), c + vec2(-6.0, 2.0)];
+            p.add(egui::Shape::convex_polygon(pts, Color32::TRANSPARENT, s));
+            if muted {
+                let r = Stroke::new(1.5, RED.gamma_multiply(alpha));
+                p.line_segment([c + vec2(3.0, -3.0), c + vec2(8.0, 3.0)], r);
+                p.line_segment([c + vec2(8.0, -3.0), c + vec2(3.0, 3.0)], r);
+            } else {
+                p.line_segment([c + vec2(3.0, -2.5), c + vec2(4.5, 0.0)], s);
+                p.line_segment([c + vec2(4.5, 0.0), c + vec2(3.0, 2.5)], s);
+                p.line_segment([c + vec2(5.5, -4.5), c + vec2(7.5, 0.0)], s);
+                p.line_segment([c + vec2(7.5, 0.0), c + vec2(5.5, 4.5)], s);
+            }
+        }
+        Icon::Mic { on } => {
+            let col = if on { GREEN.gamma_multiply(alpha) } else { GRAY.gamma_multiply(alpha) };
+            let m = Stroke::new(1.3, col);
+            p.rect_stroke(Rect::from_center_size(c + vec2(0.0, -2.5), vec2(5.0, 8.0)), 2.5, m, egui::StrokeKind::Inside);
+            for (a, b) in [((-4.0, -1.0), (-4.0, 1.0)), ((-4.0, 1.0), (0.0, 5.0)), ((0.0, 5.0), (4.0, 1.0)), ((4.0, 1.0), (4.0, -1.0)), ((0.0, 5.0), (0.0, 7.5))] {
+                p.line_segment([c + vec2(a.0, a.1), c + vec2(b.0, b.1)], m);
+            }
+            if !on {
+                p.line_segment([c + vec2(-6.0, 7.0), c + vec2(6.0, -8.0)], Stroke::new(1.5, RED.gamma_multiply(alpha)));
+            }
         }
         Icon::Close => {
             p.line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], s);
@@ -270,6 +309,35 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
                                     }
                                 }
                             });
+                        }
+                        if let (true, Some(a)) = (stats.connected, &stats.audio) {
+                            let r = icon_button(ui, Icon::Speaker { muted: a.muted }, interactive, alpha).on_hover_text(
+                                format!("Ses: %{}{}  (tıkla: sustur, sağ tık: ses seviyesi, tekerlek: ayarla)", a.volume, if a.muted { " - kapalı" } else { "" }),
+                            );
+                            out.over_button |= r.hovered();
+                            out.toggle_mute |= r.clicked();
+                            if r.hovered() {
+                                let dy: f32 = ctx.input(|i| {
+                                    i.raw.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum()
+                                });
+                                if dy != 0.0 {
+                                    out.set_volume = Some((a.volume as i32 + if dy > 0.0 { 5 } else { -5 }).clamp(0, 100) as u32);
+                                }
+                            }
+                            egui::Popup::context_menu(&r).show(|ui| {
+                                let mut v = a.volume;
+                                if ui.add(egui::Slider::new(&mut v, 0..=100).suffix("%")).changed() {
+                                    out.set_volume = Some(v);
+                                }
+                            });
+                            let tip = if a.mic_msg.is_empty() {
+                                format!("Mikrofon {} (host'taki sanal kabloya gider)", if a.mic_on { "açık" } else { "kapalı" })
+                            } else {
+                                a.mic_msg.clone()
+                            };
+                            let r = icon_button(ui, Icon::Mic { on: a.mic_on }, interactive, alpha).on_hover_text(tip);
+                            out.over_button |= r.hovered();
+                            out.toggle_mic |= r.clicked();
                         }
                         if stats.connected {
                             let label = egui::RichText::new("Aa").monospace().size(12.0).color(
