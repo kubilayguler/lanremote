@@ -1155,6 +1155,7 @@ dependencies = [
  "serde_json",
  "socket2",
  "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

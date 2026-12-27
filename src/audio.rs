@@ -10,13 +10,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
 };
+use windows::Win32::System::Variant::VT_BLOB;
 
 pub const RATE: u32 = 48_000;
 /// Samples per channel in one datagram (5 ms).
@@ -180,6 +182,13 @@ fn find_render(filters: &[String]) -> Result<(IMMDevice, String)> {
 fn open_client(dev: &IMMDevice, loopback: bool, buffer_ms: i64) -> Result<IAudioClient> {
     unsafe {
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+        init_client(&client, loopback, buffer_ms)?;
+        Ok(client)
+    }
+}
+
+fn init_client(client: &IAudioClient, loopback: bool, buffer_ms: i64) -> Result<()> {
+    unsafe {
         let fmt = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 2,
@@ -194,14 +203,72 @@ fn open_client(dev: &IMMDevice, loopback: bool, buffer_ms: i64) -> Result<IAudio
             flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         }
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_ms * 10_000, 0, &fmt, None)?;
+        Ok(())
+    }
+}
+
+/// Signals that `ActivateAudioInterfaceAsync` has finished.
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activated(std::sync::mpsc::Sender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _op: Ref<IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// Loopback of everything the PC plays except this process (and its children), so the client's
+/// microphone, which we play into the virtual cable, is never sent back to the client.
+/// Not tied to an output device. Needs Windows 10 2004 or later.
+fn open_loopback_excluding_self() -> Result<IAudioClient> {
+    // Boxed: Windows may still read it if the activation outlives our wait.
+    let mut params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: std::process::id(),
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    });
+    // ManuallyDrop: dropping a PROPVARIANT would free the blob, which `params` owns.
+    let mut prop = std::mem::ManuallyDrop::new(PROPVARIANT::default());
+    unsafe {
+        let inner = &mut *prop.Anonymous.Anonymous;
+        inner.vt = VT_BLOB;
+        inner.Anonymous.blob = BLOB {
+            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+            pBlobData: &mut *params as *mut _ as *mut u8,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = Activated(tx).into();
+        let op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*prop as *const PROPVARIANT),
+            &handler,
+        )?;
+        if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            std::mem::forget(params);
+            bail!("process loopback activation timed out");
+        }
+        let (mut hr, mut unk) = (HRESULT(0), None::<IUnknown>);
+        op.GetActivateResult(&mut hr, &mut unk)?;
+        hr.ok()?;
+        let client: IAudioClient = unk.context("process loopback: no interface")?.cast()?;
+        init_client(&client, true, 40)?;
         Ok(client)
     }
 }
 
 /// Reads `dev` (or the loopback of a render device) while `run()`; `emit` gets 5 ms stereo frames.
-fn capture(dev: &IMMDevice, loopback: bool, run: &dyn Fn() -> bool, mut emit: impl FnMut(&[i16])) -> Result<()> {
+fn capture(dev: &IMMDevice, loopback: bool, run: &dyn Fn() -> bool, emit: impl FnMut(&[i16])) -> Result<()> {
+    capture_client(&open_client(dev, loopback, 40)?, run, emit)
+}
+
+fn capture_client(client: &IAudioClient, run: &dyn Fn() -> bool, mut emit: impl FnMut(&[i16])) -> Result<()> {
     unsafe {
-        let client = open_client(dev, loopback, 40)?;
         let cap: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let mut acc: Vec<i16> = Vec::with_capacity(FRAME * 8);
@@ -284,19 +351,27 @@ fn keep_running(run: &dyn Fn() -> bool, mut f: impl FnMut() -> Result<()>) {
 
 // ---------------------------------------------------------------- host
 
-/// Host: streams the default output device's loopback to the client until `stop`.
+/// Host: streams what the PC plays to the client until `stop`, leaving out our own output (the
+/// client's microphone). Older Windows: loopback of the default output device, own output included.
 pub fn host_send(udp: UdpSocket, dest: SocketAddr, stop: Arc<AtomicBool>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let _com = Com::init();
         precise_timers();
         let run = || !stop.load(Ordering::Relaxed);
+        // Kept across retries: the client drops packets whose number goes backwards.
+        let mut seq = 0u32;
         keep_running(&run, || {
-            let dev = default_device(eRender)?;
-            let mut seq = 0u32;
-            capture(&dev, true, &run, |pcm| {
+            let send = |pcm: &[i16]| {
                 let _ = udp.send_to(&packet(seq, pcm), dest);
                 seq = seq.wrapping_add(1);
-            })
+            };
+            match open_loopback_excluding_self() {
+                Ok(client) => capture_client(&client, &run, send),
+                Err(e) => {
+                    eprintln!("audio: {e:#}; using the default device's loopback");
+                    capture(&default_device(eRender)?, true, &run, send)
+                }
+            }
         });
     })
 }
@@ -442,7 +517,8 @@ pub fn client_start(ctl: Arc<Ctl>, sock: UdpSocket, host: SocketAddr, alive: Arc
 
 // ---------------------------------------------------------------- self test
 
-/// Diagnostics: mutes the default output, plays a tone and checks that the loopback still hears it.
+/// Diagnostics: mutes the default output, plays a tone and checks that the loopback still hears it
+/// and that the loopback excluding this process does not.
 pub fn selftest(report: &str) -> Result<()> {
     let _com = Com::init();
     precise_timers();
@@ -452,7 +528,7 @@ pub fn selftest(report: &str) -> Result<()> {
     let was_muted = unsafe { vol.GetMute()?.as_bool() };
     unsafe { vol.SetMute(true, std::ptr::null())? };
 
-    let result = (|| -> Result<(f64, usize)> {
+    let result = (|| -> Result<(f64, usize, Result<(f64, usize)>)> {
         let ring = Arc::new(Ring::default());
         let stop = Arc::new(AtomicBool::new(false));
         let player = {
@@ -483,24 +559,34 @@ pub fn selftest(report: &str) -> Result<()> {
             })
         };
         std::thread::sleep(Duration::from_millis(500));
-        let started = std::time::Instant::now();
-        let (mut sum, mut count, mut frames) = (0f64, 0usize, 0usize);
-        capture(&dev, true, &|| started.elapsed() < Duration::from_millis(1500), |pcm| {
-            frames += 1;
-            for &s in pcm {
-                sum += (s as f64) * (s as f64);
-            }
-            count += pcm.len();
-        })?;
+        let measure = |client: &IAudioClient| -> Result<(f64, usize)> {
+            let started = std::time::Instant::now();
+            let (mut sum, mut count, mut frames) = (0f64, 0usize, 0usize);
+            capture_client(client, &|| started.elapsed() < Duration::from_millis(1500), |pcm| {
+                frames += 1;
+                for &s in pcm {
+                    sum += (s as f64) * (s as f64);
+                }
+                count += pcm.len();
+            })?;
+            Ok(((sum / count.max(1) as f64).sqrt(), frames))
+        };
+        let plain = open_client(&dev, true, 40).and_then(|c| measure(&c));
+        let excluded = open_loopback_excluding_self().and_then(|c| measure(&c));
         stop.store(true, Ordering::Relaxed);
         let _ = player.join();
-        Ok(((sum / count.max(1) as f64).sqrt(), frames))
+        let (rms, frames) = plain?;
+        Ok((rms, frames, excluded))
     })();
 
     unsafe { vol.SetMute(was_muted, std::ptr::null())? };
     let line = match result {
-        Ok((rms, frames)) => format!(
-            "device: {name}\nmuted during test: yes (restored to {was_muted})\nloopback frames: {frames}\nloopback RMS: {rms:.1} (tone amplitude 8000 -> expect ~5656)\n"
+        Ok((rms, frames, excluded)) => format!(
+            "device: {name}\nmuted during test: yes (restored to {was_muted})\nloopback frames: {frames}\nloopback RMS: {rms:.1} (tone amplitude 8000 -> expect ~5656)\nexcluding self: {}\n",
+            match excluded {
+                Ok((rms, frames)) => format!("frames {frames}, RMS {rms:.1} (expect 0 if nothing else plays)"),
+                Err(e) => format!("ERROR: {e:#}"),
+            }
         ),
         Err(e) => format!("device: {name}\nERROR: {e:#}\n"),
     };
