@@ -78,6 +78,17 @@ pub enum H2C {
     /// Progress text about the microphone path (e.g. waiting for the host user to approve the
     /// virtual cable install); does not change the on/off state.
     MicInfo(String),
+    /// Which screen the host shows (sent on change, video mode).
+    Screen(HostScreen),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostScreen {
+    Normal,
+    /// UAC prompt; `remote`: the host's helper lets the client see and answer it.
+    Uac { remote: bool },
+    /// Lock screen, Ctrl+Alt+Del screen, ...
+    Locked,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]

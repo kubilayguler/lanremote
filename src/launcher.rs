@@ -1,7 +1,9 @@
 //! Main menu window: lists LanRemote PCs on the LAN, connects with one click,
 //! and hosts this PC (approval prompts, active session).
 use crate::config::{AppConfig, device_name, id_key};
+use crate::desktop;
 use crate::discovery::{self, Discovery};
+use crate::host::secure::{self, Installed};
 use crate::host::{self, HostState};
 use crate::proto::DEFAULT_PORT;
 use anyhow::Result;
@@ -10,7 +12,7 @@ use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
 const YELLOW: Color32 = Color32::from_rgb(240, 200, 60);
@@ -37,7 +39,25 @@ struct Viewer {
     target: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Computers,
+    Settings,
+}
+
 struct Launcher {
+    page: Page,
+    /// Commands from the tray icon and from later starts of the app.
+    commands: crossbeam_channel::Receiver<desktop::Cmd>,
+    /// Closed to the tray (or started hidden by Windows).
+    in_tray: bool,
+    quitting: bool,
+    frames: u32,
+    autostart: bool,
+    /// Output device names for the microphone choice, read when the settings page opens.
+    devices: Vec<String>,
+    secure: (Instant, Installed),
+    secure_busy: Arc<AtomicBool>,
     cfg: Arc<Mutex<AppConfig>>,
     name: String,
     ip: String,
@@ -47,20 +67,32 @@ struct Launcher {
     viewer: Option<Viewer>,
     status: Arc<Mutex<Option<(String, Kind)>>>,
     manual_ip: String,
-    attention_for_pending: bool,
-    attention_for_cable: bool,
+    /// The user was already alerted about the open question.
+    attention: bool,
     /// Menu window hidden while a viewer window is open (the host service keeps running).
     hide: Arc<AtomicBool>,
     is_hidden: bool,
 }
 
-pub fn run() -> Result<()> {
+pub fn run(instance: desktop::Instance, startup: bool) -> Result<()> {
+    // Keep the "start with Windows" entry valid when the exe was moved.
+    let autostart = desktop::autostart();
+    if autostart {
+        let _ = desktop::set_autostart(true);
+    }
     let cfg = Arc::new(Mutex::new(AppConfig::load()));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LanRemote")
-            .with_inner_size([440.0, 560.0])
-            .with_min_inner_size([360.0, 420.0]),
+            .with_icon(egui::IconData {
+                rgba: desktop::icon_rgba(),
+                width: desktop::ICON_SIZE as u32,
+                height: desktop::ICON_SIZE as u32,
+            })
+            .with_inner_size([1280.0, 720.0])
+            .with_min_inner_size([960.0, 600.0])
+            .with_clamp_size_to_monitor_size(true),
+        centered: true,
         ..Default::default()
     };
     eframe::run_native(
@@ -91,7 +123,22 @@ pub fn run() -> Result<()> {
                 });
             }
 
+            let (tx, commands) = crossbeam_channel::unbounded();
+            let send = desktop::forward(tx, ctx.clone());
+            instance.watch(send.clone());
+            desktop::start_tray(send);
+            let in_tray = startup && cfg.lock().unwrap().start_hidden;
+
             Ok(Box::new(Launcher {
+                page: Page::Computers,
+                commands,
+                in_tray,
+                quitting: false,
+                frames: 0,
+                autostart,
+                devices: Vec::new(),
+                secure: (Instant::now(), secure::installed()),
+                secure_busy: Arc::new(AtomicBool::new(false)),
                 cfg,
                 ip: discovery::local_ip().map(|i| i.to_string()).unwrap_or_else(|| "?".into()),
                 name,
@@ -101,8 +148,7 @@ pub fn run() -> Result<()> {
                 viewer: None,
                 status: Arc::new(Mutex::new(None)),
                 manual_ip: String::new(),
-                attention_for_pending: false,
-                attention_for_cable: false,
+                attention: false,
                 hide: Arc::new(AtomicBool::new(false)),
                 is_hidden: false,
             }))
@@ -130,7 +176,11 @@ impl Launcher {
         cmd.args(["client", &ip, "--port", &port.to_string(), "--host-name", &target])
             .args(["--device-id", &cfg.device_id.to_string(), "--device-name", &self.name])
             .args(["--mode", if cfg.video { "video" } else { "input" }])
-            .args(["--fps", &cfg.fps.to_string()]);
+            .args(["--fps", &cfg.fps.to_string()])
+            .args(["--bitrate", &cfg.view_bitrate.to_string(), "--volume", &cfg.view_volume.to_string()]);
+        if cfg.view_pinned {
+            cmd.arg("--pinned");
+        }
         if let Some(token) = host_id.and_then(|id| cfg.known_hosts.get(&id_key(id))) {
             cmd.args(["--token", token]);
         }
@@ -162,6 +212,19 @@ impl Launcher {
                         }
                         None
                     }
+                    "PREF" => {
+                        if let Some((key, Ok(v))) = rest.split_once(' ').map(|(k, v)| (k, v.parse::<u32>())) {
+                            let mut c = cfg.lock().unwrap();
+                            match key {
+                                "bitrate" => c.view_bitrate = v,
+                                "volume" => c.view_volume = v,
+                                "pinned" => c.view_pinned = v != 0,
+                                _ => {}
+                            }
+                            c.save();
+                        }
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(u) = update {
@@ -170,7 +233,6 @@ impl Launcher {
                 }
             }
             hide.store(false, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.request_repaint();
         });
         let stdin = child.stdin.take();
@@ -201,7 +263,7 @@ impl Launcher {
     fn pano_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         let connected = self.viewer.is_some() || self.host.active.lock().unwrap().is_some();
-        let btn = egui::Button::new(RichText::new("📋  Panoyu aç").size(16.0).strong())
+        let btn = egui::Button::new(RichText::new("Panoyu aç").size(16.0).strong())
             .min_size(egui::vec2(ui.available_width(), 36.0));
         let hint = if connected {
             "Metin, resim ve dosyaları iki bilgisayar arasında paylaş"
@@ -214,18 +276,47 @@ impl Launcher {
         ui.add_space(6.0);
     }
 
-    /// Hides the menu window while the viewer is open; shows it again afterwards or when
-    /// this PC needs an approval decision.
+    /// Hides the menu window while the viewer is open or the app is in the tray; shows it again
+    /// when this PC needs a decision from the user.
     fn sync_visibility(&mut self, ctx: &egui::Context) {
-        let pending = self.host.pending.lock().unwrap().is_some();
-        let want_hidden = self.hide.load(Ordering::Relaxed) && self.viewer.is_some() && !pending;
+        let asking = self.host.pending.lock().unwrap().is_some()
+            || matches!(*self.host.cable.lock().unwrap(), crate::host::Cable::Asking(_));
+        let viewing = self.hide.load(Ordering::Relaxed) && self.viewer.is_some();
+        let want_hidden = (self.in_tray || viewing) && !asking;
         if want_hidden != self.is_hidden {
             self.is_hidden = want_hidden;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!want_hidden));
             if !want_hidden {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                focus_window(ctx);
             }
+        }
+        if !asking {
+            self.attention = false;
+        } else if !self.attention {
+            self.attention = true;
+            focus_window(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+        }
+    }
+
+    fn handle_commands(&mut self, ctx: &egui::Context) {
+        while let Ok(cmd) = self.commands.try_recv() {
+            match cmd {
+                desktop::Cmd::Show => {
+                    self.in_tray = false;
+                    self.hide.store(false, Ordering::Relaxed);
+                    focus_window(ctx);
+                }
+                desktop::Cmd::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.cfg.lock().unwrap().close_to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.in_tray = true;
         }
     }
 
@@ -241,22 +332,12 @@ impl Launcher {
     }
 
     fn host_section(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
         if let Some(err) = self.host.error.lock().unwrap().clone() {
             ui.colored_label(RED, err);
         }
 
         let pending = self.host.pending.lock().unwrap().as_ref().map(|p| (p.name.clone(), p.ip));
-        match pending {
-            Some((name, ip)) => {
-                if !self.attention_for_pending {
-                    self.attention_for_pending = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Critical,
-                    ));
-                }
+        if let Some((name, ip)) = pending {
                 card(ui, YELLOW, |ui| {
                     ui.label(RichText::new(format!("{name} ({ip})")).strong());
                     ui.label("bu bilgisayarı kontrol etmek istiyor.");
@@ -270,8 +351,6 @@ impl Launcher {
                     });
                     ui.label(RichText::new("İzin verilen cihaz hatırlanır, sonraki bağlantılar onaysız açılır.").small().weak());
                 });
-            }
-            None => self.attention_for_pending = false,
         }
 
         enum CableUi {
@@ -286,14 +365,6 @@ impl Launcher {
         };
         match cable {
             CableUi::Ask => {
-                if !self.attention_for_cable {
-                    self.attention_for_cable = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Critical,
-                    ));
-                }
                 card(ui, YELLOW, |ui| {
                     ui.label(RichText::new("Sanal mikrofon kurulsun mu?").strong());
                     ui.label("Bağlı cihazın mikrofonu için VB-Cable (vb-audio.com) indirilip kurulacak. Windows yönetici izni isteyecek.");
@@ -308,12 +379,11 @@ impl Launcher {
                 });
             }
             CableUi::Busy => {
-                self.attention_for_cable = false;
                 card(ui, YELLOW, |ui| {
                     ui.label("Sanal mikrofon (VB-Cable) kuruluyor... Yönetici izni penceresini onaylayın.");
                 });
             }
-            CableUi::None => self.attention_for_cable = false,
+            CableUi::None => {}
         }
 
         let active = self.host.active.lock().unwrap().as_ref().map(|a| (a.name.clone(), a.ip, a.mode));
@@ -335,7 +405,7 @@ impl Launcher {
     }
 
     fn peers_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Ağdaki bilgisayarlar").size(15.0).strong());
+        ui.label(RichText::new("Ağdaki bilgisayarlar").size(22.0).strong());
         ui.add_space(4.0);
         let peers = match &self.disc {
             Ok(d) => d.list(),
@@ -374,22 +444,127 @@ impl Launcher {
         }
     }
 
-    fn settings_section(&mut self, ui: &mut egui::Ui) {
-        let mut cfg = self.cfg.lock().unwrap();
-        let before = (cfg.video, cfg.fps, cfg.hw_encode);
-        ui.horizontal(|ui| {
-            ui.label("Mod:");
-            ui.radio_value(&mut cfg.video, true, "Ekran + kontrol");
-            ui.radio_value(&mut cfg.video, false, "Sadece fare/klavye");
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Ayarlar").size(22.0).strong());
+        ui.add_space(8.0);
+
+        let mut cfg = self.cfg.lock().unwrap().clone();
+        let mut changed = false;
+        group(ui, "Genel", |ui| {
+            changed |= ui
+                .checkbox(&mut cfg.close_to_tray, "Kapatınca simge durumuna küçült")
+                .on_hover_text("Pencere kapanır, uygulama saatin yanındaki simgede çalışmaya devam eder")
+                .changed();
+            if ui.checkbox(&mut self.autostart, "Windows açılınca başlat").changed() {
+                if let Err(e) = desktop::set_autostart(self.autostart) {
+                    self.set_status(format!("Otomatik başlatma: {e:#}"), Kind::Err);
+                }
+                self.autostart = desktop::autostart();
+            }
+            ui.add_enabled_ui(self.autostart, |ui| {
+                ui.indent("start_hidden", |ui| {
+                    changed |= ui.checkbox(&mut cfg.start_hidden, "Başlangıçta gizli aç (sadece simge)").changed();
+                });
+            });
         });
-        ui.horizontal(|ui| {
-            ui.label("FPS:");
-            ui.radio_value(&mut cfg.fps, 60, "60");
-            ui.radio_value(&mut cfg.fps, 120, "120");
+
+        group(ui, "Bağlantı", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Mod:");
+                changed |= ui.radio_value(&mut cfg.video, true, "Ekran + kontrol").changed();
+                changed |= ui.radio_value(&mut cfg.video, false, "Sadece fare/klavye").changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("FPS:");
+                changed |= ui.radio_value(&mut cfg.fps, 60, "60").changed();
+                changed |= ui.radio_value(&mut cfg.fps, 120, "120").changed();
+            });
+            ui.label(RichText::new("Sonraki bağlantıda geçerli olur.").small().weak());
         });
-        ui.checkbox(&mut cfg.hw_encode, "GPU kodlama (deneysel, host)");
-        if before != (cfg.video, cfg.fps, cfg.hw_encode) {
-            cfg.save();
+
+        group(ui, "Bu bilgisayar kontrol edilirken", |ui| {
+            changed |= ui.checkbox(&mut cfg.hw_encode, "GPU ile kodla (deneysel)").changed();
+            ui.horizontal(|ui| {
+                ui.label("Gelen mikrofon sesi:");
+                let auto = "Otomatik (VB-Cable)";
+                let shown = if cfg.mic_device.is_empty() { auto.to_string() } else { cfg.mic_device.clone() };
+                egui::ComboBox::from_id_salt("mic_device").width(320.0).selected_text(shown).show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(&mut cfg.mic_device, String::new(), auto).changed();
+                    for d in &self.devices {
+                        changed |= ui.selectable_value(&mut cfg.mic_device, d.clone(), d).changed();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            self.secure_setting(ui);
+        });
+        if changed {
+            let mut c = self.cfg.lock().unwrap();
+            c.close_to_tray = cfg.close_to_tray;
+            c.start_hidden = cfg.start_hidden;
+            c.video = cfg.video;
+            c.fps = cfg.fps;
+            c.hw_encode = cfg.hw_encode;
+            c.mic_device = cfg.mic_device;
+            c.save();
+        }
+
+        group(ui, "Güvenlik", |ui| {
+            ui.horizontal(|ui| self.security_buttons(ui));
+        });
+    }
+
+    /// Optional SYSTEM helper that shows the UAC prompt to the controlling PC.
+    fn secure_setting(&mut self, ui: &mut egui::Ui) {
+        if self.secure.0.elapsed() > Duration::from_secs(1) {
+            self.secure = (Instant::now(), secure::installed());
+        }
+        let busy = self.secure_busy.load(Ordering::Relaxed);
+        let (text, color, install) = match self.secure.1 {
+            Installed::No => ("kapalı", Color32::GRAY, Some("Kur")),
+            Installed::Running => ("açık", GREEN, None),
+            Installed::Stopped => ("kurulu ama çalışmıyor", YELLOW, Some("Onar")),
+            Installed::Outdated => ("güncelleme gerekli", YELLOW, Some("Güncelle")),
+        };
+        let mut request = None;
+        ui.horizontal(|ui| {
+            ui.label("Yönetici izni ekranını uzaktan onaylama:");
+            ui.colored_label(color, text);
+            ui.add_enabled_ui(!busy, |ui| {
+                if let Some(label) = install {
+                    if ui.button(label).clicked() {
+                        request = Some(true);
+                    }
+                }
+                if self.secure.1 != Installed::No && ui.button("Kaldır").clicked() {
+                    request = Some(false);
+                }
+            });
+            if busy {
+                ui.spinner();
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Kurulunca eşleşmiş cihazlar bu PC'de yönetici izni verebilir ve yönetici pencerelerini kontrol edebilir. \
+                 Bu PC'de çalışan başka programlar da bu yardımcıyı kötüye kullanabilir. Bağlantı şifresizdir: \
+                 uzaktan yazılan parolalar ağda okunabilir. Sadece güvendiğin ağda kullan.",
+            )
+            .size(12.0)
+            .weak(),
+        );
+        if let Some(on) = request {
+            self.secure_busy.store(true, Ordering::Relaxed);
+            let (status, busy, ctx) = (self.status.clone(), self.secure_busy.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let done = if on { "Uzaktan yönetici izni desteği kuruldu" } else { "Uzaktan yönetici izni desteği kaldırıldı" };
+                *status.lock().unwrap() = Some(match secure::request(on) {
+                    Ok(()) => (done.into(), Kind::Ok),
+                    Err(e) => (format!("Uzaktan yönetici izni desteği: {e:#}"), Kind::Err),
+                });
+                busy.store(false, Ordering::Relaxed);
+                ctx.request_repaint();
+            });
         }
     }
 
@@ -439,24 +614,54 @@ impl Launcher {
         }
     }
 
-    fn advanced_section(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Gelişmiş").show(ui, |ui| {
-            if ui.button("Güvenlik duvarı izni ekle (yönetici)").clicked() {
-                match add_firewall_rule() {
-                    Ok(()) => self.set_status("Güvenlik duvarı için yönetici onayı istendi", Kind::Info),
-                    Err(e) => self.set_status(format!("Güvenlik duvarı: {e}"), Kind::Err),
+    fn security_buttons(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Güvenlik duvarı izni ekle (yönetici)").clicked() {
+            match add_firewall_rule() {
+                Ok(()) => self.set_status("Güvenlik duvarı için yönetici onayı istendi", Kind::Info),
+                Err(e) => self.set_status(format!("Güvenlik duvarı: {e}"), Kind::Err),
+            }
+        }
+        if ui.button("Eşleşmeleri sıfırla").clicked() {
+            let mut c = self.cfg.lock().unwrap();
+            c.trusted.clear();
+            c.known_hosts.clear();
+            c.save();
+            drop(c);
+            self.set_status("Tüm eşleşmeler silindi", Kind::Info);
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(12.0);
+        ui.label(RichText::new("LanRemote").size(24.0).strong());
+        ui.label(RichText::new(format!("{}\n{}", self.name, self.ip)).weak());
+        ui.add_space(16.0);
+        for (page, label) in [(Page::Computers, "Bilgisayarlar"), (Page::Settings, "Ayarlar")] {
+            let b = egui::Button::selectable(self.page == page, RichText::new(label).size(16.0))
+                .min_size(egui::vec2(ui.available_width(), 36.0));
+            if ui.add(b).clicked() && self.page != page {
+                self.page = page;
+                if page == Page::Settings {
+                    self.devices = crate::audio::render_names();
+                    self.autostart = desktop::autostart();
                 }
             }
-            if ui.button("Eşleşmeleri sıfırla").clicked() {
-                let mut c = self.cfg.lock().unwrap();
-                c.trusted.clear();
-                c.known_hosts.clear();
-                c.save();
-                drop(c);
-                self.set_status("Tüm eşleşmeler silindi", Kind::Info);
-            }
-        });
+        }
     }
+}
+
+fn focus_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    card(ui, Color32::from_gray(60), |ui| {
+        ui.label(RichText::new(title).size(15.0).strong());
+        ui.add_space(4.0);
+        add(ui);
+    });
+    ui.add_space(4.0);
 }
 
 fn card(ui: &mut egui::Ui, accent: Color32, add: impl FnOnce(&mut egui::Ui)) {
@@ -489,35 +694,45 @@ fn add_firewall_rule() -> Result<()> {
 }
 
 impl eframe::App for Launcher {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Also runs while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_viewer();
-        self.sync_visibility(ui.ctx());
-        egui::Panel::bottom("pano").show(ui, |ui| self.pano_bar(ui));
-        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("LanRemote").size(22.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("Bu PC: {}  ·  {}", self.name, self.ip)).weak());
-                    });
-                });
-                ui.add_space(8.0);
+        self.handle_commands(ctx);
+        // eframe shows the window after its first frame, so hiding only works after that.
+        if self.frames > 0 {
+            self.sync_visibility(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.frames == 0 {
+            ui.ctx().request_repaint();
+        }
+        self.frames = self.frames.saturating_add(1);
+        egui::Panel::left("menu").exact_size(220.0).resizable(false).show(ui, |ui| self.sidebar(ui));
+        egui::Panel::bottom("pano").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.status_section(ui);
+            self.pano_bar(ui);
+        });
+        egui::Frame::central_panel(ui.style()).inner_margin(20).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 self.host_section(ui);
-                self.peers_section(ui);
-                ui.add_space(6.0);
-                ui.separator();
-                self.settings_section(ui);
-                self.manual_section(ui);
-                ui.separator();
-                self.status_section(ui);
-                ui.add_space(6.0);
-                self.advanced_section(ui);
+                match self.page {
+                    Page::Computers => {
+                        self.peers_section(ui);
+                        ui.add_space(10.0);
+                        self.manual_section(ui);
+                    }
+                    Page::Settings => self.settings_page(ui),
+                }
             });
         });
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
     fn on_exit(&mut self) {
+        desktop::remove_tray();
         if let Some(v) = &mut self.viewer {
             let _ = v.child.kill();
         }

@@ -1,4 +1,4 @@
-//! Minimal top-center navbar: live stats + minimize / maximize / fullscreen / close.
+//! Minimal top-center navbar: fps + latency, sound, microphone, settings, window buttons.
 use eframe::egui::{self, Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, vec2};
 
 pub const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
@@ -78,14 +78,13 @@ pub struct Stats {
     pub rtt_ms: Option<f32>,
     pub latency_ms: Option<f32>,
     pub loss_pct: Option<f32>,
-    /// Shown as a tooltip over the numbers.
+    /// Shown as a tooltip over the numbers and in the settings popup.
     pub details: Vec<String>,
     pub connected: bool,
-    pub capture: bool,
     pub resolution: Option<[usize; 2]>,
     /// Bitrate the host currently encodes at (Mbit/s).
     pub bitrate_mbps: Option<f32>,
-    /// 0 = automatic, else the fixed choice in Mbit/s. Menu only shown in video mode.
+    /// 0 = automatic, else the fixed choice in Mbit/s. Only shown in video mode.
     pub bitrate_sel: u32,
     pub show_bitrate: bool,
     pub pinned: bool,
@@ -118,6 +117,7 @@ enum Icon {
     Pin { on: bool },
     Speaker { muted: bool },
     Mic { on: bool },
+    Gear,
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, alpha: f32) -> egui::Response {
@@ -181,6 +181,14 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, alpha: f32) -> egui
                 p.line_segment([c + vec2(-6.0, 7.0), c + vec2(6.0, -8.0)], Stroke::new(1.5, RED.gamma_multiply(alpha)));
             }
         }
+        Icon::Gear => {
+            p.circle_stroke(c, 4.5, s);
+            p.circle_stroke(c, 1.5, s);
+            for i in 0..8 {
+                let d = egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 8.0);
+                p.line_segment([c + d * 4.5, c + d * 7.0], Stroke::new(2.0, s.color));
+            }
+        }
         Icon::Close => {
             p.line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], s);
             p.line_segment([c + vec2(4.5, -4.5), c + vec2(-4.5, 4.5)], s);
@@ -204,10 +212,11 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
     if alpha <= 0.01 {
         return out;
     }
+    let was_open = egui::Popup::is_any_open(ctx);
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
 
-    let area = egui::Area::new(Id::new("navbar"))
+    let area = egui::Area::new(Id::unique("navbar"))
         .anchor(Align2::CENTER_TOP, vec2(0.0, 6.0) + offset)
         .order(Order::Foreground)
         .interactable(true)
@@ -253,17 +262,6 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
                                 (None, Some(r)) => stat(ui, format!("{r:.1} ms"), rtt_level(r).color(), alpha, "000.0 ms"),
                                 _ => stat(ui, "-- ms".into(), GRAY, alpha, "000.0 ms"),
                             }
-                            // Video-mode slots stay reserved (placeholder) until their value arrives.
-                            if stats.fps.is_some() {
-                                match stats.loss_pct {
-                                    Some(l) => stat(ui, format!("{l:.1}% loss"), loss_level(l).color(), alpha, "00.0% loss"),
-                                    None => stat(ui, "--% loss".into(), GRAY, alpha, "00.0% loss"),
-                                }
-                                match stats.resolution {
-                                    Some([w, h]) => stat(ui, format!("{w}x{h}"), GRAY, alpha, "0000x0000"),
-                                    None => stat(ui, "--".into(), GRAY, alpha, "0000x0000"),
-                                }
-                            }
                             });
                             if !stats.details.is_empty() {
                                 group.response.on_hover_ui(|ui| {
@@ -272,47 +270,11 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
                                     }
                                 });
                             }
-                            if stats.show_bitrate {
-                                let a = if stats.bitrate_sel == 0 { "A " } else { "" };
-                                match stats.bitrate_mbps {
-                                    Some(b) => stat(ui, format!("{a}{b:.0} Mb"), GRAY, alpha, "A 000 Mb"),
-                                    None => stat(ui, "-- Mb".into(), GRAY, alpha, "A 000 Mb"),
-                                }
-                            }
-                            stat(
-                                ui,
-                                if stats.capture { "● ctrl" } else { "○ local" }.into(),
-                                if stats.capture { GREEN } else { GRAY },
-                                alpha,
-                                "○ local",
-                            );
                         }
 
-                        if stats.connected && stats.show_bitrate {
-                            let text = if stats.bitrate_sel == 0 { "Auto".to_string() } else { format!("{} Mb", stats.bitrate_sel) };
-                            ui.add_enabled_ui(interactive, |ui| {
-                                let r = egui::ComboBox::from_id_salt("bitrate_sel")
-                                    .selected_text(egui::RichText::new(text).monospace().size(12.0))
-                                    .width(64.0)
-                                    .show_ui(ui, |ui| {
-                                        let mut sel = stats.bitrate_sel;
-                                        ui.selectable_value(&mut sel, 0, "Auto");
-                                        for m in (5..=100).step_by(5) {
-                                            ui.selectable_value(&mut sel, m, format!("{m} Mbit/s"));
-                                        }
-                                        sel
-                                    });
-                                out.over_button |= r.response.hovered();
-                                if let Some(sel) = r.inner {
-                                    if sel != stats.bitrate_sel {
-                                        out.set_bitrate = Some(sel);
-                                    }
-                                }
-                            });
-                        }
                         if let (true, Some(a)) = (stats.connected, &stats.audio) {
                             let r = icon_button(ui, Icon::Speaker { muted: a.muted }, interactive, alpha).on_hover_text(
-                                format!("Ses: %{}{}  (tıkla: sustur, sağ tık: ses seviyesi, tekerlek: ayarla)", a.volume, if a.muted { " - kapalı" } else { "" }),
+                                format!("Ses: %{}{}  (tıkla: sustur, tekerlek: ayarla)", a.volume, if a.muted { " - kapalı" } else { "" }),
                             );
                             out.over_button |= r.hovered();
                             out.toggle_mute |= r.clicked();
@@ -324,12 +286,6 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
                                     out.set_volume = Some((a.volume as i32 + if dy > 0.0 { 5 } else { -5 }).clamp(0, 100) as u32);
                                 }
                             }
-                            egui::Popup::context_menu(&r).show(|ui| {
-                                let mut v = a.volume;
-                                if ui.add(egui::Slider::new(&mut v, 0..=100).suffix("%")).changed() {
-                                    out.set_volume = Some(v);
-                                }
-                            });
                             let tip = if a.mic_msg.is_empty() {
                                 format!("Mikrofon {} (host'taki sanal kabloya gider)", if a.mic_on { "açık" } else { "kapalı" })
                             } else {
@@ -340,16 +296,20 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
                             out.toggle_mic |= r.clicked();
                         }
                         if stats.connected {
-                            let label = egui::RichText::new("Aa").monospace().size(12.0).color(
-                                if stats.char_mode { GREEN } else { GRAY }.gamma_multiply(alpha),
-                            );
-                            let r = ui
-                                .add_enabled(interactive, egui::Button::new(label).frame(false))
-                                .on_hover_text(
-                                    "Karakter modu: yazdığın karakter host'ta aynen çıkar (klavye düzeninden bağımsız). Kısayol: Ctrl+Alt+F9",
-                                );
+                            let mut r = icon_button(ui, Icon::Gear, interactive, alpha);
+                            if !was_open {
+                                r = r.on_hover_text("Ayarlar");
+                            }
                             out.over_button |= r.hovered();
-                            out.toggle_char |= r.clicked();
+                            egui::Popup::from_toggle_button_response(&r)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    // Small viewer window: the popup scrolls.
+                                    let height = (ctx.content_rect().height() - 60.0).max(120.0);
+                                    egui::ScrollArea::vertical()
+                                        .max_height(height)
+                                        .show(ui, |ui| super::settings::show(ui, stats, &mut out));
+                                });
                         }
 
                         ui.add_space(4.0);
@@ -374,9 +334,10 @@ pub fn show(ctx: &egui::Context, stats: &Stats, alpha: f32, interactive: bool, o
                 });
         });
     if interactive {
-        out.reset_pos = area.response.double_clicked();
+        out.reset_pos |= area.response.double_clicked();
     }
-    out.popup_open = egui::Popup::is_any_open(ctx);
+    // Still true in the frame whose click closes the popup: that click is not for the host.
+    out.popup_open = was_open || egui::Popup::is_any_open(ctx);
     out.rect = Some(area.response.rect);
     out
 }

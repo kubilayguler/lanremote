@@ -164,6 +164,18 @@ fn friendly_name(dev: &IMMDevice) -> String {
 /// Marker in the error text when no virtual cable exists (the host may offer to install one).
 pub const NO_CABLE: &str = "Host'ta sanal mikrofon cihazı yok";
 
+/// Names of the active output devices (choices for the microphone cable).
+pub fn render_names() -> Vec<String> {
+    let _com = Com::init();
+    let list = || -> Result<Vec<String>> {
+        unsafe {
+            let list = enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            (0..list.GetCount()?).map(|i| Ok(friendly_name(&list.Item(i)?))).collect()
+        }
+    };
+    list().unwrap_or_default()
+}
+
 fn find_render(filters: &[String]) -> Result<(IMMDevice, String)> {
     unsafe {
         let list = enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;

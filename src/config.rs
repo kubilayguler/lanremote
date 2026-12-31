@@ -21,6 +21,14 @@ pub struct AppConfig {
     pub mic_device: String,
     /// Access key of this PC's LAN Pano (shared board).
     pub pano_token: String,
+    /// Closing the main window keeps the app in the notification area.
+    pub close_to_tray: bool,
+    /// Started by Windows: open without a window.
+    pub start_hidden: bool,
+    /// Viewer choices remembered between sessions (bitrate 0 = automatic).
+    pub view_bitrate: u32,
+    pub view_volume: u32,
+    pub view_pinned: bool,
 }
 
 impl Default for AppConfig {
@@ -34,6 +42,11 @@ impl Default for AppConfig {
             hw_encode: false,
             mic_device: String::new(),
             pano_token: String::new(),
+            close_to_tray: true,
+            start_hidden: true,
+            view_bitrate: 0,
+            view_volume: 100,
+            view_pinned: false,
         }
     }
 }

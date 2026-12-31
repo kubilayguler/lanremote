@@ -3,6 +3,7 @@
 mod capture;
 mod hwenc;
 mod inject;
+pub mod secure;
 mod stream;
 pub use stream::bench;
 
@@ -221,7 +222,7 @@ fn run_session(
         None
     };
 
-    let mut injector = inject::Injector::default();
+    let mut injector = secure::Router::default();
     while let Ok(msg) = net::recv_msg::<C2H, _>(&mut stream) {
         match msg {
             C2H::Input(ev) => injector.apply(ev),

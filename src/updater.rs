@@ -13,7 +13,7 @@ use std::time::Duration;
 const REPO: &str = "kubilayguler/lanremote";
 const ASSET: &str = "lanremote.exe";
 /// Set on the restarted process so a bad release can never cause an update loop.
-const SKIP_ENV: &str = "LANREMOTE_SKIP_UPDATE";
+pub const SKIP_ENV: &str = "LANREMOTE_SKIP_UPDATE";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Commit this exe was built from (CI only; local builds never self-update).
@@ -124,7 +124,7 @@ fn install(rel: &Release, token: Option<&str>, progress: &AtomicU64) -> Result<(
 /// Restarts this exe (marked so it does not check for updates again) and ends this process.
 fn restart() -> ! {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).env(SKIP_ENV, "1").spawn();
+        let _ = Command::new(exe).args(std::env::args_os().skip(1)).env(SKIP_ENV, "1").spawn();
     }
     std::process::exit(0);
 }

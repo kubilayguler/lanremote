@@ -1,12 +1,13 @@
 //! Client: borderless egui window showing the host screen, forwarding input.
 pub mod hook;
 mod navbar;
+mod settings;
 mod stats;
 mod video;
 
 use crate::audio;
 use crate::net;
-use crate::proto::{C2H, H2C, InputEvent, Mode, now_us};
+use crate::proto::{C2H, H2C, HostScreen, InputEvent, Mode, now_us};
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::Sender;
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, ResizeDirection, Vec2, ViewportCommand, vec2};
@@ -25,10 +26,20 @@ pub struct Config {
     pub token: Option<String>,
     pub mode: Mode,
     pub fps: u32,
+    /// Remembered choices of the last session.
+    pub prefs: Prefs,
+}
+
+#[derive(Clone, Copy)]
+pub struct Prefs {
+    /// Fixed bitrate in Mbit/s, 0 = automatic.
+    pub bitrate: u32,
+    pub volume: u32,
+    pub pinned: bool,
 }
 
 /// Lines on stdout are read by the launcher: `STATUS <text>`, `TOKEN <host_id> <token>`,
-/// `CONNECTED`, `ERROR <text>`.
+/// `CONNECTED`, `ERROR <text>`, `PREF <bitrate|volume|pinned> <number>` (remembered choice).
 fn report(kind: &str, text: &str) {
     println!("{kind} {text}");
 }
@@ -42,6 +53,8 @@ pub struct Shared {
     /// Host app locked the cursor: forward relative mouse motion (set by `H2C::RelativeMouse`).
     pub relative: AtomicBool,
     pub audio: Arc<audio::Ctl>,
+    /// UAC prompt or lock screen on the host (`H2C::Screen`).
+    pub screen: Mutex<HostScreen>,
 }
 
 pub fn run(cfg: Config) -> Result<()> {
@@ -94,7 +107,7 @@ fn connect(cfg: &Config) -> Result<(TcpStream, std::net::UdpSocket, std::net::Ud
                 break;
             }
             H2C::Reject(why) => bail!("{why}"),
-            H2C::Pong { .. } | H2C::Stats { .. } | H2C::Pano { .. } | H2C::RelativeMouse(_) | H2C::MicStatus { .. } | H2C::MicInfo(_) => {}
+            H2C::Pong { .. } | H2C::Stats { .. } | H2C::Pano { .. } | H2C::RelativeMouse(_) | H2C::MicStatus { .. } | H2C::MicInfo(_) | H2C::Screen(_) => {}
         }
     }
     stream.set_read_timeout(None)?;
@@ -115,7 +128,10 @@ fn run_viewer(
         stats: stats::Stats::default(),
         relative: AtomicBool::new(false),
         audio: Arc::new(audio::Ctl::default()),
+        screen: Mutex::new(HostScreen::Normal),
     });
+    let prefs = cfg.prefs;
+    shared.audio.volume.store(prefs.volume.min(100), Ordering::Relaxed);
     if cfg.mode == Mode::Video {
         let s = shared.clone();
         audio::client_start(shared.audio.clone(), audio_sock, addr, Arc::new(move || s.alive.load(Ordering::Relaxed)));
@@ -124,6 +140,9 @@ fn run_viewer(
     hook::set_capture(cfg.mode == Mode::Video);
 
     let (tx, rx) = crossbeam_channel::unbounded::<C2H>();
+    if cfg.mode == Mode::Video && prefs.bitrate != 0 {
+        let _ = tx.send(C2H::SetBitrate { mbps: prefs.bitrate });
+    }
 
     // Writer thread: everything to the host goes through one channel.
     {
@@ -215,6 +234,10 @@ fn run_viewer(
                                 *shared.audio.mic_msg.lock().unwrap() = text;
                                 ctx.request_repaint();
                             }
+                            H2C::Screen(s) => {
+                                *shared.screen.lock().unwrap() = s;
+                                ctx.request_repaint();
+                            }
                             H2C::RelativeMouse(on) => {
                                 shared.relative.store(on, Ordering::Relaxed);
                                 ctx.request_repaint();
@@ -240,7 +263,7 @@ fn run_viewer(
             if let Err(e) = hook::install(tx.clone(), ctx.clone()) {
                 eprintln!("keyboard hook failed: {e:#}");
             }
-            Ok(Box::new(App::new(mode, tx, shared)))
+            Ok(Box::new(App::new(mode, tx, shared, prefs)))
         }),
     );
     // Network threads are detached; exit the whole process when the window closes.
@@ -266,6 +289,8 @@ struct App {
     navbar_until: f64,
     pinned: bool,
     bitrate_sel: u32,
+    /// Volume last reported to the launcher (sent once the slider is released).
+    saved_volume: u32,
     popup_open: bool,
     grabbed: bool,
     focused: bool,
@@ -275,7 +300,7 @@ struct App {
 }
 
 impl App {
-    fn new(mode: Mode, tx: Sender<C2H>, shared: Arc<Shared>) -> Self {
+    fn new(mode: Mode, tx: Sender<C2H>, shared: Arc<Shared>, prefs: Prefs) -> Self {
         Self {
             mode,
             tx,
@@ -287,8 +312,9 @@ impl App {
             nav_drag_from: None,
             navbar_last_rect: None,
             navbar_until: 4.0,
-            pinned: false,
-            bitrate_sel: 0,
+            pinned: prefs.pinned,
+            bitrate_sel: prefs.bitrate,
+            saved_volume: prefs.volume,
             popup_open: false,
             grabbed: false,
             focused: true,
@@ -522,6 +548,18 @@ impl eframe::App for App {
                 painter.text(screen.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(18.0), Color32::LIGHT_GRAY);
             }
         }
+        let host_screen = *self.shared.screen.lock().unwrap();
+        let notice = match host_screen {
+            HostScreen::Uac { remote: false } => {
+                Some("Host'ta yönetici izni bekleniyor\nEvet / Hayır host'un başında seçilmeli. Görüntü sonra kendiliğinden döner.")
+            }
+            HostScreen::Locked => Some("Host'ta kilit ekranı açık\nGörüntü, kilit açılınca kendiliğinden döner."),
+            _ => None,
+        };
+        if let (true, Some(text)) = (connected, notice) {
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+            painter.text(screen.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(18.0), navbar::YELLOW);
+        }
         if !connected {
             painter.text(
                 screen.center() + vec2(0.0, 32.0),
@@ -540,7 +578,7 @@ impl eframe::App for App {
             self.navbar_until = time + 1.5;
         }
         let visible = self.mode == Mode::Input || self.pinned || time < self.navbar_until;
-        let alpha = ctx.animate_bool_with_time(egui::Id::new("navbar_fade"), visible, 0.2);
+        let alpha = ctx.animate_bool_with_time(egui::Id::unique("navbar_fade"), visible, 0.2);
         let st = &self.shared.stats;
         let video = self.mode == Mode::Video;
         let au = &self.shared.audio;
@@ -557,7 +595,6 @@ impl eframe::App for App {
             loss_pct: if video { st.loss_pct.opt() } else { None },
             details: if video { detail_lines(st) } else { Vec::new() },
             connected,
-            capture,
             resolution: self.texture.as_ref().map(|t| t.resolution()),
             bitrate_mbps: video.then(|| st.bitrate_kbps.load(Ordering::Relaxed) as f32 / 1000.0).filter(|b| *b > 0.0),
             bitrate_sel: self.bitrate_sel,
@@ -576,6 +613,7 @@ impl eframe::App for App {
         self.popup_open = nav.popup_open;
         if nav.toggle_pin {
             self.pinned = !self.pinned;
+            report("PREF", &format!("pinned {}", self.pinned as u8));
         }
         if nav.toggle_mute {
             au.muted.fetch_xor(true, Ordering::Relaxed);
@@ -583,6 +621,11 @@ impl eframe::App for App {
         if let Some(v) = nav.set_volume {
             au.volume.store(v, Ordering::Relaxed);
             au.muted.store(v == 0, Ordering::Relaxed);
+        }
+        let volume = au.volume.load(Ordering::Relaxed);
+        if volume != self.saved_volume && !ctx.input(|i| i.pointer.any_down()) {
+            self.saved_volume = volume;
+            report("PREF", &format!("volume {volume}"));
         }
         if nav.toggle_mic {
             let on = !au.mic_on.load(Ordering::Relaxed);
@@ -595,6 +638,7 @@ impl eframe::App for App {
         }
         if let Some(sel) = nav.set_bitrate {
             self.bitrate_sel = sel;
+            report("PREF", &format!("bitrate {sel}"));
             let _ = self.tx.send(C2H::SetBitrate { mbps: sel });
         }
 

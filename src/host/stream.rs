@@ -2,11 +2,12 @@
 //! with a retransmission cache (NACK) and loss-driven adaptive bitrate.
 use super::capture::Capturer;
 use super::hwenc::HwEncoder;
+use super::secure;
 use crate::h264::{H264Encoder, I420};
 use crate::net;
 use crate::netopt::{QosFlow, WifiLowLatency, precise_timers};
-use crate::proto::{FRAG_PAYLOAD, H2C, VIDEO_HEADER, VideoHeader, now_us};
-use anyhow::Result;
+use crate::proto::{FRAG_PAYLOAD, H2C, HostScreen, VIDEO_HEADER, VideoHeader, now_us};
+use anyhow::{Context, Result};
 use crossbeam_channel::Receiver;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -164,10 +165,17 @@ fn encode_loop(ctl: &Arc<VideoCtl>, fps: u32, writer: &Mutex<TcpStream>) -> Resu
     let _wifi = WifiLowLatency::enable();
     let _qos = QosFlow::video(&ctl.udp, ctl.dest);
 
-    let mut cap = Capturer::new()?;
-    let mut yuv = I420::new(cap.width, cap.height);
+    // Both are None while the desktop cannot be captured (UAC prompt, lock screen, display
+    // change); the loop keeps retrying, so the session survives. During a UAC prompt the
+    // optional helper supplies the images (`cap` None, `enc` Some).
+    let mut cap: Option<Capturer> = None;
+    let mut enc: Option<Enc> = None;
+    let mut yuv = I420::new(2, 2);
     let mut applied_kbps = ctl.target_kbps.load(Ordering::Relaxed);
-    let mut enc = Enc::new(&cap, fps, applied_kbps)?;
+    let feed = secure::Feed::start();
+    let mut screen = HostScreen::Normal;
+    let mut screen_checked: Option<Instant> = None;
+    let mut last_open: Option<Instant> = None;
 
     let (ptx, prx) = crossbeam_channel::bounded::<Vec<Vec<u8>>>(3);
     {
@@ -188,27 +196,59 @@ fn encode_loop(ctl: &Arc<VideoCtl>, fps: u32, writer: &Mutex<TcpStream>) -> Resu
     let (mut enc_time, mut enc_n, mut report) = (Duration::ZERO, 0u32, Instant::now());
 
     while !ctl.stop.load(Ordering::Relaxed) {
+        if screen_checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
+            screen_checked = Some(Instant::now());
+            let now = if secure::normal_desktop() {
+                HostScreen::Normal
+            } else if feed.prompt() {
+                HostScreen::Uac { remote: true }
+            } else if secure::uac_prompt_open() {
+                HostScreen::Uac { remote: false }
+            } else {
+                HostScreen::Locked
+            };
+            if now != screen {
+                if screen == HostScreen::Normal || now == HostScreen::Normal {
+                    // Other desktop: start over with a new capturer and encoder.
+                    (cap, enc, have_image) = (None, None, false);
+                    fresh_capture_us = None;
+                }
+                screen = now;
+                if net::send_msg(&mut *writer.lock().unwrap(), &H2C::Screen(screen)).is_err() {
+                    break;
+                }
+            }
+        }
+
         let now = Instant::now();
-        let encode_now = have_image && (now >= slot || (fresh_capture_us.is_some() && now + early >= slot));
+        let encode_now = have_image && enc.is_some() && (now >= slot || (fresh_capture_us.is_some() && now + early >= slot));
         if encode_now {
             slot += frame_dur;
             if slot + frame_dur < now {
                 slot = now; // fell behind (e.g. capture stalled): do not burst to catch up
             }
+            let Some(e) = enc.as_mut() else { continue };
             let target = ctl.target_kbps.load(Ordering::Relaxed);
             if target != applied_kbps {
-                enc.set_bitrate(target);
+                e.set_bitrate(target);
                 applied_kbps = target;
             }
             if ctl.keyreq.load(Ordering::Relaxed) && last_key.elapsed() >= KEYFRAME_MIN_GAP {
                 ctl.keyreq.store(false, Ordering::Relaxed);
-                enc.force_keyframe();
+                e.force_keyframe();
             }
             // Latency is measured from capture; repeated (unchanged) frames count from now.
             let capture_us = fresh_capture_us.take().unwrap_or_else(now_us) as u32;
 
             let t0 = Instant::now();
-            let (data, key) = enc.encode(&cap, &yuv)?;
+            let (data, key) = match e.encode(cap.as_ref(), &yuv) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("encode: {err:#}; reinitializing");
+                    (cap, enc, have_image) = (None, None, false);
+                    continue;
+                }
+            };
             enc_time += t0.elapsed();
             enc_n += 1;
             if key {
@@ -257,7 +297,39 @@ fn encode_loop(ctl: &Arc<VideoCtl>, fps: u32, writer: &Mutex<TcpStream>) -> Resu
 
         let wake = if fresh_capture_us.is_some() { slot.checked_sub(early).unwrap_or(slot) } else { slot };
         let wait_ms = wake.saturating_duration_since(now).as_millis() as u32;
-        let got = if enc.is_hw() { cap.capture_gpu(wait_ms) } else { cap.capture(wait_ms, &mut yuv) };
+        let got = match (&mut cap, &enc) {
+            (Some(c), Some(e)) if e.is_hw() => c.capture_gpu(wait_ms),
+            (Some(c), Some(_)) => c.capture(wait_ms, &mut yuv),
+            _ if screen == HostScreen::Normal => {
+                if last_open.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                last_open = Some(Instant::now());
+                match open_capture(fps, applied_kbps) {
+                    Ok((c, e)) => {
+                        yuv = I420::new(c.width, c.height);
+                        have_image = false;
+                        (cap, enc) = (Some(c), Some(e));
+                    }
+                    Err(e) => eprintln!("capture: {e:#}; retrying"),
+                }
+                continue;
+            }
+            _ => match feed.take_frame() {
+                Some(f) => {
+                    if enc.is_none() || f.width != yuv.width || f.height != yuv.height {
+                        enc = Enc::software(fps, applied_kbps).map_err(|e| eprintln!("encoder: {e:#}")).ok();
+                    }
+                    yuv = f;
+                    Ok(true)
+                }
+                None => {
+                    std::thread::sleep(Duration::from_millis(u64::from(wait_ms.clamp(1, 10))));
+                    Ok(false)
+                }
+            },
+        };
         match got {
             Ok(true) => {
                 have_image = true;
@@ -266,23 +338,19 @@ fn encode_loop(ctl: &Arc<VideoCtl>, fps: u32, writer: &Mutex<TcpStream>) -> Resu
             Ok(false) => {}
             Err(e) => {
                 eprintln!("capture: {e:#}; reinitializing");
-                std::thread::sleep(Duration::from_millis(200));
-                if let Ok(c) = Capturer::new() {
-                    if c.width != cap.width || c.height != cap.height {
-                        yuv = I420::new(c.width, c.height);
-                        have_image = false;
-                    }
-                    cap = c;
-                    match Enc::new(&cap, fps, applied_kbps) {
-                        Ok(e) => enc = e,
-                        Err(e) => eprintln!("encoder reinit: {e:#}"),
-                    }
-                    enc.force_keyframe();
-                }
+                (cap, enc, have_image) = (None, None, false);
+                fresh_capture_us = None;
+                screen_checked = None;
             }
         }
     }
     Ok(())
+}
+
+fn open_capture(fps: u32, kbps: u32) -> Result<(Capturer, Enc)> {
+    let cap = Capturer::new()?;
+    let enc = Enc::new(&cap, fps, kbps)?;
+    Ok((cap, enc))
 }
 
 /// Hardware (GPU) encoder when available, OpenH264 on the CPU otherwise.
@@ -302,6 +370,10 @@ impl Enc {
                 Err(e) => eprintln!("hardware encoder unavailable: {e:#}; using software"),
             }
         }
+        Self::software(fps, kbps)
+    }
+
+    fn software(fps: u32, kbps: u32) -> Result<Self> {
         let mut e = H264Encoder::new(MAX_KBPS / 1000, fps)?;
         e.set_bitrate(kbps);
         Ok(Self::Sw(e))
@@ -325,9 +397,9 @@ impl Enc {
         }
     }
 
-    fn encode(&mut self, cap: &Capturer, yuv: &I420) -> Result<(&[u8], bool)> {
+    fn encode(&mut self, cap: Option<&Capturer>, yuv: &I420) -> Result<(&[u8], bool)> {
         match self {
-            Self::Hw(e) => e.encode(cap.frame()),
+            Self::Hw(e) => e.encode(cap.context("no GPU frame")?.frame()),
             Self::Sw(e) => e.encode(yuv),
         }
     }
@@ -366,7 +438,7 @@ pub fn bench(fps: u32, frames: u32, report: &str) -> Result<()> {
             let _ = if enc.is_hw() { cap.capture_gpu(0) } else { cap.capture(0, &mut yuv) };
         }
         let t0 = Instant::now();
-        let (data, key) = enc.encode(&cap, &yuv)?;
+        let (data, key) = enc.encode(Some(&cap), &yuv)?;
         let dt = t0.elapsed() + conv;
         total += dt;
         worst = worst.max(dt);
